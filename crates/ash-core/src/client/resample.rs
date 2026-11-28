@@ -71,7 +71,7 @@ mod tests {
             [(48000, 44100, 2), (44100, 48000, 1), (48000, 96000, 6)]
         {
             let input: Vec<f32> = (0..4200 * channels)
-                .map(|i| ((i as f32 * 0.01).sin()))
+                .map(|i| (i as f32 * 0.01).sin())
                 .collect();
             let mut single = LinearResampler::new(channels, input_rate, output_rate);
             let expected = single.process(&input);
