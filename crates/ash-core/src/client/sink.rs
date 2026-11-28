@@ -408,7 +408,7 @@ pub mod cpal_sink {
                                     let excess = q.len() - cap;
                                     // Do not split interleaved channel frames.
                                     let channels = dev_channels as usize;
-                                    let aligned = (excess + channels - 1) / channels * channels;
+                                    let aligned = excess.div_ceil(channels) * channels;
                                     let to_drop = aligned.min(q.len());
                                     q.drain(..to_drop);
                                 }

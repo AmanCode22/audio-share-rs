@@ -544,6 +544,7 @@ async fn run_once(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn udp_loop(
     host: String,
     port: u16,
