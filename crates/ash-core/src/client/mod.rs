@@ -553,6 +553,7 @@ async fn udp_loop(
     sink: SharedSink,
     received: Arc<AtomicU64>,
     tracker: Arc<Mutex<SeqTracker>>,
+    last_udp: Arc<AtomicU64>,
 ) -> Result<()> {
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
     sock.connect((host.as_str(), port)).await?;

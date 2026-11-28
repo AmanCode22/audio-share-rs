@@ -409,7 +409,8 @@ pub mod cpal_sink {
                                     // Do not split interleaved channel frames.
                                     let channels = dev_channels as usize;
                                     let aligned = (excess + channels - 1) / channels * channels;
-                                    q.drain(..aligned.min(q.len()));
+                                    let to_drop = aligned.min(q.len());
+                                    q.drain(..to_drop);
                                 }
                             }
                         }
