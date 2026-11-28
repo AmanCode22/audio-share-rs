@@ -1,238 +1,192 @@
-// AudioShare Companion UI — talks to the Tauri backend via invoke()/events.
-
+// Tauri-backed desktop interface. Escape network-supplied names via textContent.
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
-
 const $ = (id) => document.getElementById(id);
-
-// ---------- tabs ----------
-function selectTab(which) {
-  const server = which === "server";
-  $("tab-server").classList.toggle("active", server);
-  $("tab-client").classList.toggle("active", !server);
-  $("pane-server").classList.toggle("active", server);
-  $("pane-client").classList.toggle("active", !server);
-}
-$("tab-server").onclick = () => selectTab("server");
-$("tab-client").onclick = () => selectTab("client");
-
-// ---------- helpers ----------
-function fmtBytes(n) {
-  if (!n && n !== 0) return "—";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let v = n, i = 0;
-  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
-  return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${units[i]}`;
-}
-
-// ---------- server pane ----------
+const portOf = (field) => { const p = Number($(field).value); if (!Number.isInteger(p) || p < 1 || p > 65535) throw Error('Port must be between 1 and 65535'); return p; };
 let lanAddrs = [];
+let serverBusy = false;
+let clientBusy = false;
+let clientRequested = false;
+
+function selectTab(which) {
+  const host = which === 'server';
+  for (const [key, visible] of [['server', host], ['client', !host]]) {
+    $(`tab-${key}`).classList.toggle('active', visible);
+    $(`tab-${key}`).setAttribute('aria-selected', String(visible));
+    $(`pane-${key}`).classList.toggle('active', visible);
+    $(`pane-${key}`).hidden = !visible;
+  }
+}
+$('tab-server').onclick = () => selectTab('server');
+$('tab-client').onclick = () => selectTab('client');
+
+function fmtBytes(n) {
+  if (n === undefined || n === null) return '—';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let num = Number(n), i = 0;
+  while (num >= 1024 && i < units.length - 1) { num /= 1024; i++; }
+  return `${num.toFixed(i === 0 || num >= 100 ? 0 : 1)} ${units[i]}`;
+}
+function cell(row, value) {
+  const td = document.createElement('td');
+  td.textContent = String(value);
+  row.appendChild(td);
+  return td;
+}
+function message(id, value) {
+  $(id).textContent = value || '';
+  $(id).hidden = !value;
+}
+
 async function loadAddresses() {
   try {
-    lanAddrs = await invoke("lan_address_list");
-    const sel = $("srv-host");
-    sel.innerHTML = "";
-    const any = document.createElement("option");
-    any.value = "0.0.0.0";
-    any.textContent = "All interfaces (0.0.0.0)";
-    sel.appendChild(any);
-    for (const a of lanAddrs) {
-      const o = document.createElement("option");
-      o.value = a;
-      o.textContent = a;
-      sel.appendChild(o);
-    }
-    const priv = lanAddrs.find((a) =>
-      /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(a)
-    );
-    if (priv) sel.value = priv;
-  } catch (e) {
-    console.warn("lan addresses failed", e);
-  }
+    lanAddrs = await invoke('lan_address_list');
+    const sel = $('srv-host');
+    sel.replaceChildren(new Option('All interfaces · recommended', '0.0.0.0'));
+    for (const a of lanAddrs) sel.add(new Option(a, a));
+    // Bind on all interfaces so Wi-Fi and Ethernet devices can both connect.
+    sel.value = '0.0.0.0';
+  } catch (e) { message('srv-error', `Could not list network interfaces: ${e}`); }
 }
-
 async function loadDevices() {
   try {
-    const devices = await invoke("list_capture_devices");
-    const sel = $("srv-device");
-    sel.innerHTML = "";
-    const def = document.createElement("option");
-    def.value = "";
-    def.textContent = "Default device";
-    sel.appendChild(def);
-    for (const d of devices) {
-      const o = document.createElement("option");
-      o.value = d.name;
-      o.textContent = `${d.is_default ? "[default] " : ""}${d.name}${
-        d.sample_rate ? ` (${d.sample_rate} Hz, ${d.channels} ch)` : ""
-      }`;
-      sel.appendChild(o);
+    const devices = await invoke('list_capture_devices');
+    const sel = $('srv-device');
+    sel.replaceChildren(new Option('System default', ''));
+    for (const d of devices) sel.add(new Option(`${d.is_default ? '● ' : ''}${d.name}`, d.name));
+  } catch (e) { message('srv-error', `Could not list capture devices: ${e}`); }
+  try {
+    const devices = await invoke('list_output_devices_cmd');
+    const sel = $('cli-device');
+    sel.replaceChildren(new Option('System default', ''));
+    for (const d of devices) sel.add(new Option(`${d.is_default ? '● ' : ''}${d.name}`, d.name));
+  } catch (e) { $('cl-msg').textContent = `Could not list output devices: ${e}`; }
+}
+$('srv-block').oninput = (e) => $('srv-block-label').textContent = `${e.target.value} ms`;
+$('cli-buffer').oninput = (e) => $('cli-buffer-label').textContent = `${e.target.value} ms`;
+$('cli-volume').oninput = (e) => $('cli-volume-label').textContent = `${e.target.value}%`;
+
+$('srv-start').onclick = async () => {
+  if (serverBusy) return;
+  serverBusy = true;
+  $('srv-start').disabled = true;
+  message('srv-error', '');
+  try {
+    await invoke('server_start', { opts: {
+      host: $('srv-host').value === '0.0.0.0' ? null : $('srv-host').value,
+      port: portOf('srv-port'), source: $('srv-source').value,
+      device: $('srv-device').value || null, encoding: $('srv-encoding').value,
+      blockMs: Number($('srv-block').value), name: $('srv-name').value.trim() || 'AudioShare-RS',
+      mdns: $('srv-mdns').checked,
+    }});
+  } catch (e) { message('srv-error', `Unable to share audio: ${e}`); }
+  finally { serverBusy = false; await refreshStats(); }
+};
+$('srv-stop').onclick = async () => {
+  $('srv-stop').disabled = true;
+  try { await invoke('server_stop'); }
+  catch (e) { message('srv-error', `Unable to stop sharing: ${e}`); }
+  await refreshStats();
+};
+
+$('scan-btn').onclick = async () => {
+  $('scan-btn').disabled = true;
+  $('scan-status').textContent = 'Searching for Audio Share hosts…';
+  try {
+    const found = await invoke('discover_servers', { timeoutMs: 3500 });
+    const rows = $('mdns-rows'); rows.replaceChildren();
+    $('mdns-table').hidden = found.length === 0;
+    for (const d of found) {
+      const tr = document.createElement('tr');
+      cell(tr, d.name); cell(tr, `${d.host}:${d.port}`);
+      const last = document.createElement('td');
+      const select = document.createElement('button');
+      select.className = 'btn secondary'; select.textContent = 'Select';
+      select.onclick = () => { $('cli-host').value = d.host; $('cli-port').value = d.port; $('cli-host').focus(); };
+      last.appendChild(select); tr.appendChild(last); rows.appendChild(tr);
     }
-    const outputs = await invoke("list_output_devices_cmd");
-    const osel = $("cli-device");
-    osel.innerHTML = "";
-    const odef = document.createElement("option");
-    odef.value = "";
-    odef.textContent = "System default";
-    osel.appendChild(odef);
-    for (const d of outputs) {
-      const o = document.createElement("option");
-      o.value = d.name;
-      o.textContent = `${d.is_default ? "[default] " : ""}${d.name}`;
-      osel.appendChild(o);
+    $('scan-status').textContent = found.length ? `${found.length} host${found.length === 1 ? '' : 's'} available` : 'No hosts found. You can enter an IP address manually.';
+  } catch (e) { $('scan-status').textContent = `Discovery failed: ${e}`; }
+  finally { $('scan-btn').disabled = false; }
+};
+
+$('cli-start').onclick = async () => {
+  if (clientBusy || clientRequested) return;
+  clientBusy = true;
+  $('cli-start').disabled = true;
+  try {
+    const host = $('cli-host').value.trim();
+    if (!host) throw Error('Enter a host address or select a discovered device');
+    await invoke('client_start', { opts: {
+      host, port: portOf('cli-port'), tcpData: $('cli-tcp').checked,
+      outputDevice: $('cli-device').value || null,
+      bufferMs: Number($('cli-buffer').value), volume: Number($('cli-volume').value) / 100,
+    }});
+    clientRequested = true;
+    $('cl-msg').textContent = `Connecting to ${host}…`;
+  } catch (e) { $('cl-msg').textContent = `Could not start playback: ${e}`; }
+  finally { clientBusy = false; await refreshStats(); }
+};
+$('cli-stop').onclick = async () => {
+  $('cli-stop').disabled = true;
+  try {
+    await invoke('client_stop');
+    clientRequested = false;
+    $('cl-msg').textContent = 'Disconnected';
+  } catch (e) { $('cl-msg').textContent = `Could not disconnect: ${e}`; }
+  await refreshStats();
+};
+
+function renderStats({ server, client }) {
+  $('st-clients').textContent = server.running ? server.clients.length : '0';
+  $('st-bytes').textContent = fmtBytes(server.running ? server.total_bytes : 0);
+  $('st-format').textContent = server.running ? server.format : '—';
+  $('st-drops').textContent = server.running ? server.udp_drops : '0';
+  $('host-state-title').textContent = server.running ? 'Your audio is live' : 'Ready when you are';
+  $('peer-table').hidden = !server.running || server.clients.length === 0;
+  $('peer-empty').hidden = server.running && server.clients.length > 0;
+  const peerRows = $('peer-rows'); peerRows.replaceChildren();
+  if (server.running) {
+    for (const p of server.clients) {
+      const tr = document.createElement('tr');
+      cell(tr, p.addr); cell(tr, p.tcp_data ? 'TCP' : 'UDP');
+      cell(tr, p.rtt_ms == null ? '—' : `${p.rtt_ms} ms`); cell(tr, fmtBytes(p.sent_bytes));
+      peerRows.appendChild(tr);
     }
-  } catch (e) {
-    console.warn("device list failed", e);
-  }
+    // Avoid advertising a wildcard bind address to users.
+    const addr = (server.bind_addr.startsWith('0.0.0.0') || server.bind_addr.startsWith('[::]'))
+      ? (lanAddrs.find((a) => /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(a)) || lanAddrs[0])
+      : server.bind_addr.split(':')[0];
+    $('connect-hint').textContent = addr ? `Connect from a phone at ${addr}:${server.port}` : `Sharing on port ${server.port}. Find your computer's LAN IP to connect.`;
+  } else $('connect-hint').textContent = 'Start sharing to make your audio available.';
+  $('srv-start').disabled = server.running || serverBusy;
+  $('srv-stop').disabled = !server.running;
+
+  $('cl-buffer').textContent = client.connected ? `${client.buffered_ms} ms` : '—';
+  $('cl-recv').textContent = fmtBytes(client.bytes_received);
+  $('cl-loss').textContent = client.lost_packets;
+  $('cl-rtt').textContent = client.rtt_ms == null ? '—' : `${client.rtt_ms} ms`;
+  $('client-state-title').textContent = client.connected ? 'Now playing' : clientRequested ? 'Trying to connect' : 'Not connected';
+  $('cli-start').disabled = clientRequested || clientBusy;
+  // A reconnecting client MUST remain stoppable.
+  $('cli-stop').disabled = !clientRequested;
+  if (client.connected) $('cl-msg').textContent = `Playing from ${client.server_name} · ${client.format}`;
+  else if (clientRequested) $('cl-msg').textContent = client.last_error ? `Reconnecting: ${client.last_error}` : 'Connecting…';
+
+  const status = $('conn-pill');
+  if (client.connected) { status.className = 'pill ok'; status.textContent = 'Listening'; $('subtitle').textContent = `Playing ${client.server_name}`; }
+  else if (server.running) { status.className = 'pill ok'; status.textContent = `${server.clients.length} listening`; $('subtitle').textContent = 'Sharing on your local network'; }
+  else if (clientRequested) { status.className = 'pill'; status.textContent = 'Connecting'; $('subtitle').textContent = 'Trying to reach host'; }
+  else { status.className = 'pill'; status.textContent = 'Idle'; $('subtitle').textContent = 'Ready to share'; }
 }
 
-$("srv-block").oninput = (e) => ($("srv-block-label").textContent = `${e.target.value} ms`);
-$("cli-buffer").oninput = (e) => ($("cli-buffer-label").textContent = `${e.target.value} ms`);
-$("cli-volume").oninput = (e) => ($("cli-volume-label").textContent = `${e.target.value}%`);
-
-$("srv-start").onclick = async () => {
-  $("srv-start").disabled = true;
+async function refreshStats() {
   try {
-    await invoke("server_start", {
-      opts: {
-        host: $("srv-host").value === "0.0.0.0" ? null : $("srv-host").value,
-        port: parseInt($("srv-port").value, 10),
-        source: $("srv-source").value,
-        device: $("srv-device").value || null,
-        encoding: $("srv-encoding").value,
-        blockMs: parseInt($("srv-block").value, 10),
-        name: $("srv-name").value,
-        mdns: $("srv-mdns").checked,
-      },
-    });
-  } catch (e) {
-    $("subtitle").textContent = `error: ${e}`;
-  }
-  $("srv-start").disabled = false;
-};
-
-$("srv-stop").onclick = () => invoke("server_stop").catch(console.warn);
-
-// ---------- client pane ----------
-$("scan-btn").onclick = async () => {
-  $("scan-status").textContent = "scanning…";
-  $("scan-btn").disabled = true;
-  try {
-    const found = await invoke("discover_servers", { timeoutMs: 3000 });
-    const table = $("mdns-table");
-    const rows = $("mdns-rows");
-    rows.innerHTML = "";
-    table.hidden = found.length === 0;
-    for (const d of found) {
-      const tr = document.createElement("tr");
-      tr.innerHTML = `<td>${d.name}</td><td>${d.host}:${d.port}</td>`;
-      const td = document.createElement("td");
-      const btn = document.createElement("button");
-      btn.className = "btn flat";
-      btn.textContent = "Use";
-      btn.onclick = () => {
-        $("cli-host").value = d.host;
-        $("cli-port").value = d.port;
-      };
-      td.appendChild(btn);
-      tr.appendChild(td);
-      rows.appendChild(tr);
-    }
-    $("scan-status").textContent = found.length ? `${found.length} found` : "none found";
-  } catch (e) {
-    $("scan-status").textContent = `scan failed: ${e}`;
-  }
-  $("scan-btn").disabled = false;
-};
-
-$("cli-start").onclick = async () => {
-  $("cli-start").disabled = true;
-  try {
-    await invoke("client_start", {
-      opts: {
-        host: $("cli-host").value.trim(),
-        port: parseInt($("cli-port").value, 10),
-        tcpData: $("cli-tcp").checked,
-        outputDevice: $("cli-device").value || null,
-        bufferMs: parseInt($("cli-buffer").value, 10),
-        volume: parseInt($("cli-volume").value, 10) / 100,
-      },
-    });
-  } catch (e) {
-    $("cl-msg").textContent = `error: ${e}`;
-  }
-  $("cli-start").disabled = false;
-};
-
-$("cli-stop").onclick = () => invoke("client_stop").catch(console.warn);
-
-// ---------- live stats ----------
-listen("tick", (ev) => {
-  const { server, client } = ev.payload;
-
-  if (server.running) {
-    $("st-format").textContent = server.format || "—";
-    $("st-clients").textContent = server.clients.length;
-    $("st-bytes").textContent = fmtBytes(server.total_bytes);
-    $("st-drops").textContent = server.udp_drops;
-    const rows = $("peer-rows");
-    rows.innerHTML = "";
-    $("peer-table").hidden = server.clients.length === 0;
-    for (const c of server.clients) {
-      const tr = document.createElement("tr");
-      tr.innerHTML = `<td>${c.addr}</td><td>${c.tcp_data ? "TCP" : "UDP"}</td><td>${
-        c.rtt_ms != null ? c.rtt_ms + " ms" : "—"
-      }</td><td>${fmtBytes(c.sent_bytes)}</td>`;
-      rows.appendChild(tr);
-    }
-    $("subtitle").textContent = `sharing on ${server.bind_addr}`;
-    $("conn-pill").textContent = `${server.clients.length} listening`;
-    $("conn-pill").className = "pill " + (server.clients.length ? "ok" : "");
-    $("connect-hint").textContent = lanAddrs.length
-      ? `Players should connect to ${lanAddrs[0]}:${server.port} (or use LAN discovery).`
-      : "";
-    $("srv-stop").disabled = false;
-  } else {
-    $("st-format").textContent = "—";
-    $("st-clients").textContent = "0";
-    $("st-bytes").textContent = "0 B";
-    $("st-drops").textContent = "0";
-    $("peer-table").hidden = true;
-    $("subtitle").textContent = "not sharing";
-    $("conn-pill").textContent = "idle";
-    $("conn-pill").className = "pill";
-    $("connect-hint").textContent = "";
-    $("srv-stop").disabled = true;
-  }
-
-  if (client.connected) {
-    $("cl-buffer").textContent = `${client.buffered_ms} ms`;
-    $("cl-recv").textContent = fmtBytes(client.bytes_received);
-    $("cl-loss").textContent = client.lost_packets;
-    $("cl-rtt").textContent = client.rtt_ms != null ? `${client.rtt_ms} ms` : "—";
-    $("cl-msg").textContent = `playing from “${client.server_name}” (${client.format})` +
-      (client.reconnects ? ` · reconnects: ${client.reconnects}` : "");
-    $("conn-pill").textContent = "playing";
-    $("conn-pill").className = "pill ok";
-    $("cli-stop").disabled = false;
-    $("subtitle").textContent = `playing from ${client.server_name}`;
-  } else {
-    $("cl-buffer").textContent = "—";
-    $("cl-loss").textContent = "0";
-    $("cl-rtt").textContent = "—";
-    $("cli-stop").disabled = true;
-    if (client.last_error && !$("cli-start").disabled) {
-      $("cl-msg").textContent = `reconnecting… (${client.last_error})`;
-    } else if (!$("cli-start").disabled) {
-      $("cl-msg").textContent = "";
-    }
-    if ($("conn-pill").textContent !== "idle" && !server.running) {
-      $("conn-pill").textContent = "idle";
-      $("conn-pill").className = "pill";
-    }
-  }
-});
-
-// ---------- init ----------
+    const [server, client] = await Promise.all([invoke('server_stats'), invoke('client_stats')]);
+    renderStats({ server, client });
+  } catch (e) { console.warn('Status refresh failed', e); }
+}
+listen('tick', (ev) => renderStats(ev.payload)).catch(console.warn);
 loadAddresses();
 loadDevices();
+refreshStats();

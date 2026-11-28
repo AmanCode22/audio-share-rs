@@ -27,9 +27,10 @@ object Protocol {
     const val TYPE_STOP: Int = 8
 
     const val FLAG_TCP_DATA: Int = 1
+    const val FLAG_EXTENDED_REGISTRATION: Int = 2
 
     const val HEADER_LEN: Int = 12
-    const val MTU_DATA_MAX: Int = 1464
+    const val MTU_DATA_MAX: Int = 1200
 
     data class AudioFormat(val encoding: Int, val channels: Int, val sampleRate: Int) {
         val bytesPerFrame: Int get() = when (encoding) {
@@ -88,21 +89,41 @@ object Protocol {
         val sampleRate = bb.int
         val blockMs = bb.short.toInt() and 0xFFFF
         val nameLen = bb.short.toInt() and 0xFFFF
-        if (payload.size < 12 + nameLen) throw ProtocolException("hello name truncated")
+        if (channels !in 1..8 || sampleRate !in 8000..192000 ||
+            encoding !in Encoding.S16LE..Encoding.F32LE) {
+            throw ProtocolException("unsupported sample format")
+        }
+        if (nameLen > 64 || payload.size < 12 + nameLen)
+            throw ProtocolException("invalid hello name length")
         val name = String(payload, 12, nameLen, Charsets.UTF_8)
         return Hello(AudioFormat(encoding, channels, sampleRate), blockMs, name)
     }
 
     fun startFrame(tcpData: Boolean): Pair<Int, ByteArray> =
-        Pair(if (tcpData) FLAG_TCP_DATA else 0, ByteArray(0))
+        Pair(FLAG_EXTENDED_REGISTRATION or (if (tcpData) FLAG_TCP_DATA else 0), ByteArray(0))
+
+    /** New servers return a 12-byte cookie; old servers return 4 bytes only. */
+    fun startedCookie(payload: ByteArray): ByteArray {
+        if (payload.size != 4 && payload.size != 16)
+            throw ProtocolException("invalid Started payload size ${payload.size}")
+        return if (payload.size == 16) payload.copyOfRange(4, 16) else ByteArray(0)
+    }
+
+    fun udpRegistration(session: Int, cookie: ByteArray): ByteArray {
+        if (cookie.isNotEmpty() && cookie.size != 12) throw ProtocolException("bad registration cookie")
+        return ByteBuffer.allocate(4 + cookie.size).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(session).put(cookie).array()
+    }
 
     fun startedSession(payload: ByteArray): Int {
         if (payload.size < 4) throw ProtocolException("started too short")
         return ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN).int
     }
 
-    fun tcpAudioSeq(payload: ByteArray): Int =
-        ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN).int
+    fun tcpAudioSeq(payload: ByteArray): Int {
+        if (payload.size < 4) throw ProtocolException("TCP audio frame too short")
+        return ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN).int
+    }
 
     fun tcpAudioPcm(payload: ByteArray): ByteArray = payload.copyOfRange(4, payload.size)
 

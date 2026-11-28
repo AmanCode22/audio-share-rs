@@ -34,7 +34,7 @@ class SettingsStore(private val context: Context) {
 
     val settings: Flow<Settings> = context.dataStore.data.map { p ->
         Settings(
-            host = p[Keys.HOST] ?: "192.168.1.10",
+            host = p[Keys.HOST] ?: "",
             port = p[Keys.PORT] ?: 65530,
             tcpData = (p[Keys.TCP] ?: 0) == 1,
             bufferMs = p[Keys.BUFFER] ?: 120,

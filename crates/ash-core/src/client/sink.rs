@@ -283,17 +283,19 @@ pub mod cpal_sink {
                         };
                         let err_fn = |e| tracing::warn!("output stream error: {e}");
                         let ring = Arc::clone(&ring_for_feeder);
+                        let mut scratch: Vec<f32> = Vec::new();
                         let stream = match sample_format {
                             cpal::SampleFormat::F32 => device.build_output_stream(
                                 &stream_cfg,
                                 move |data: &mut [f32], _| {
-                                    let (mut v, miss) = pop_frames(&ring, data.len());
+                                    scratch.resize(data.len(), 0.0);
+                                    let miss = pop_frames_into(&ring, &mut scratch);
                                     if miss > 0 {
                                         ring.underruns.fetch_add(1, Ordering::Relaxed);
                                     }
                                     let vol = *ring.volume.lock().unwrap();
-                                    for (d, s) in data.iter_mut().zip(v.drain(..)) {
-                                        *d = s * vol;
+                                    for (d, s) in data.iter_mut().zip(scratch.iter()) {
+                                        *d = *s * vol;
                                     }
                                 },
                                 err_fn,
@@ -302,13 +304,14 @@ pub mod cpal_sink {
                             cpal::SampleFormat::I16 => device.build_output_stream(
                                 &stream_cfg,
                                 move |data: &mut [i16], _| {
-                                    let (mut v, miss) = pop_frames(&ring, data.len());
+                                    scratch.resize(data.len(), 0.0);
+                                    let miss = pop_frames_into(&ring, &mut scratch);
                                     if miss > 0 {
                                         ring.underruns.fetch_add(1, Ordering::Relaxed);
                                     }
                                     let vol = *ring.volume.lock().unwrap();
-                                    for (d, s) in data.iter_mut().zip(v.drain(..)) {
-                                        *d = ((s * vol).clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                                    for (d, s) in data.iter_mut().zip(scratch.iter()) {
+                                        *d = ((*s * vol).clamp(-1.0, 1.0) * 32767.0).round() as i16;
                                     }
                                 },
                                 err_fn,
@@ -317,13 +320,14 @@ pub mod cpal_sink {
                             cpal::SampleFormat::U8 => device.build_output_stream(
                                 &stream_cfg,
                                 move |data: &mut [u8], _| {
-                                    let (mut v, miss) = pop_frames(&ring, data.len());
+                                    scratch.resize(data.len(), 0.0);
+                                    let miss = pop_frames_into(&ring, &mut scratch);
                                     if miss > 0 {
                                         ring.underruns.fetch_add(1, Ordering::Relaxed);
                                     }
                                     let vol = *ring.volume.lock().unwrap();
-                                    for (d, s) in data.iter_mut().zip(v.drain(..)) {
-                                        *d = (((s * vol).clamp(-1.0, 1.0) * 127.0) + 128.0).round()
+                                    for (d, s) in data.iter_mut().zip(scratch.iter()) {
+                                        *d = (((*s * vol).clamp(-1.0, 1.0) * 127.0) + 128.0).round()
                                             as u8;
                                     }
                                 },
@@ -336,7 +340,10 @@ pub mod cpal_sink {
                         tracing::info!("playback started ({} Hz, {} ch)", dev_rate, dev_channels);
 
                         // Feed loop: jitter -> f32 -> channel adapt -> resample -> ring
-                        let mut resampler = LinearResampler::new(in_channels, in_rate, dev_rate);
+                        // Channel adaptation runs first, so the resampler must use
+                        // OUTPUT channels, not the server's input count.
+                        let mut resampler =
+                            LinearResampler::new(dev_channels as usize, in_rate, dev_rate);
                         let needs_resample = in_rate != dev_rate;
                         let bps = feeder_format.bytes_per_second();
                         let bpf = feeder_format.bytes_per_frame().max(1);
@@ -347,7 +354,12 @@ pub mod cpal_sink {
                                 let mut j = jitter_for_feeder.lock().unwrap();
                                 let buffered = j.buffered_ms();
                                 if buffered > target_ms * 3 {
-                                    j.resync(target_ms as usize * 2);
+                                    // resync() takes BYTES, not milliseconds.
+                                    // Keeping ~2 x the latency target avoids
+                                    // regularly reducing stereo PCM to a few samples.
+                                    let keep =
+                                        (bps as u64 * (target_ms as u64) * 2 / 1000) as usize;
+                                    j.resync(keep - (keep % bpf));
                                 }
                                 if drain.len() < pull_bytes {
                                     let mut raw = vec![0u8; pull_bytes];
@@ -383,14 +395,22 @@ pub mod cpal_sink {
                             };
                             {
                                 let mut q = ring_for_feeder.ring.lock().unwrap();
-                                let cap = dev_rate as usize / 2;
+                                // VecDeque contains individual samples, not frames.
+                                // Keep at most roughly 2x the target playback buffer.
+                                let cap = (dev_rate as usize
+                                    * dev_channels as usize
+                                    * target_ms as usize
+                                    * 2
+                                    / 1000)
+                                    .max(dev_channels as usize * 256);
+                                q.extend(out);
                                 if q.len() > cap {
                                     let excess = q.len() - cap;
-                                    for _ in 0..excess {
-                                        q.pop_front();
-                                    }
+                                    // Do not split interleaved channel frames.
+                                    let channels = dev_channels as usize;
+                                    let aligned = (excess + channels - 1) / channels * channels;
+                                    q.drain(..aligned.min(q.len()));
                                 }
-                                q.extend(out);
                             }
                         }
                         Ok(())
@@ -417,6 +437,11 @@ pub mod cpal_sink {
             self.pushed.fetch_add(pcm.len() as u64, Ordering::Relaxed);
             if let Ok(mut j) = self.jitter.lock() {
                 j.push(pcm);
+                // Bound memory when a playback device fails or stops pulling.
+                let limit = self.format.bytes_per_second(); // 1 s max
+                if j.len() > limit {
+                    j.resync(limit);
+                }
             }
         }
 
@@ -445,18 +470,19 @@ pub mod cpal_sink {
         }
     }
 
-    fn pop_frames(ring: &SharedOut, out_len: usize) -> (Vec<f32>, usize) {
+    // Avoid allocating in the realtime audio callback; a reusable
+    // per-stream scratch buffer is captured by each CPAL closure.
+    fn pop_frames_into(ring: &SharedOut, out: &mut [f32]) -> usize {
+        out.fill(0.0);
         let mut q = match ring.ring.try_lock() {
             Ok(q) => q,
-            Err(_) => return (vec![0.0; out_len], out_len),
+            Err(_) => return out.len(),
         };
-        if q.len() < out_len {
-            let missing = out_len - q.len();
-            let mut v: Vec<f32> = q.drain(..).collect();
-            v.resize(out_len, 0.0);
-            return (v, missing);
+        let count = out.len().min(q.len());
+        for sample in out.iter_mut().take(count) {
+            *sample = q.pop_front().unwrap();
         }
-        (q.drain(..out_len).collect(), 0)
+        out.len() - count
     }
 }
 

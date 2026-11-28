@@ -41,6 +41,7 @@ sealed interface PlayerState {
         val bytesReceived: Long,
         val lostPackets: Long,
         val rttMs: Long?,
+        val transport: String,
     ) : PlayerState
 
     data class Retrying(val reason: String, val attempt: Int) : PlayerState
@@ -71,10 +72,23 @@ class NetClient(
     private val bufferedMs = AtomicInteger(0)
 
     @Volatile private var stopped = false
+    @Volatile private var forceTcp = false
+    private val lastAudioAtMs = AtomicLong(0)
+    @Volatile private var activeSocket: Socket? = null
+    @Volatile private var activeDatagram: DatagramSocket? = null
+    @Volatile private var activeTrack: AudioTrack? = null
+    private val writeLock = Any()
+
+    private fun sendFrame(output: DataOutputStream, type: Int, flags: Int, payload: ByteArray) {
+        // TCP control and periodic stats share one output stream. Without a
+        // lock, concurrent frame writes corrupt the protocol framing.
+        synchronized(writeLock) { Protocol.writeFrame(output, type, flags, payload) }
+    }
 
     fun start() {
         if (job?.isActive == true) return
         stopped = false
+        forceTcp = false
         onState(PlayerState.Connecting)
         job = scope.launch {
             var attempt = 0
@@ -97,12 +111,18 @@ class NetClient(
 
     fun stop() {
         stopped = true
+        // Cancelling a coroutine does not interrupt Java blocking socket IO.
+        // Close sockets so readFrame/receive terminate immediately.
+        runCatching { activeSocket?.close() }
+        runCatching { activeDatagram?.close() }
+        runCatching { activeTrack?.pause() }
         job?.cancel()
         job = null
         onState(PlayerState.Idle)
     }
 
     private fun emitPlaying(hello: Protocol.Hello) {
+        if (stopped) return
         val formatName = when (hello.format.encoding) {
             Protocol.Encoding.S16LE -> "PCM 16-bit"
             Protocol.Encoding.F32LE -> "PCM float"
@@ -116,14 +136,22 @@ class NetClient(
                 bytesReceived = bytesReceived.get(),
                 lostPackets = lostPackets.get(),
                 rttMs = rttMs.get().takeIf { it >= 0 },
+                transport = if (tcpData || forceTcp) "TCP" else "UDP",
             )
         )
     }
 
     private fun runOnce() {
+        val useTcpData = tcpData || forceTcp
+        bytesReceived.set(0)
+        lostPackets.set(0)
+        lastSeq.set(-1)
+        rttMs.set(-1)
         Socket().use { socket ->
+            activeSocket = socket
             socket.tcpNoDelay = true
             socket.connect(InetSocketAddress(host, port), 5000)
+            socket.soTimeout = 15000
 
             val input = DataInputStream(socket.getInputStream().buffered())
             val output = DataOutputStream(socket.getOutputStream().buffered())
@@ -137,28 +165,32 @@ class NetClient(
             Log.i(tag, "server '${hello.name}': ${hello.format.sampleRate} Hz, ${hello.format.channels} ch (block ${hello.blockMs} ms)")
 
             // 2) Start
-            val (startFlags, startPayload) = Protocol.startFrame(tcpData)
-            Protocol.writeFrame(output, Protocol.TYPE_START, startFlags, startPayload)
+            val (startFlags, startPayload) = Protocol.startFrame(useTcpData)
+            sendFrame(output, Protocol.TYPE_START, startFlags, startPayload)
 
             // 3) Started (a Ping may race ahead of it — tolerate either order)
             var session = -1
+            var registrationCookie = ByteArray(0)
             while (true) {
                 val (t, _, p) = Protocol.readFrame(input)
                 when (t) {
                     Protocol.TYPE_STARTED -> {
                         session = Protocol.startedSession(p)
+                        registrationCookie = Protocol.startedCookie(p)
                         break
                     }
                     Protocol.TYPE_PING -> {
-                        if (p.size == 8) Protocol.writeFrame(output, Protocol.TYPE_PONG, 0, p)
+                        if (p.size == 8) sendFrame(output, Protocol.TYPE_PONG, 0, p)
                     }
                     else -> Log.d(tag, "ignoring frame type $t during handshake")
                 }
             }
-            Log.i(tag, "playing — session $session, ${if (tcpData) "TCP" else "UDP"} mode")
+            Log.i(tag, "playing — session $session, ${if (useTcpData) "TCP" else "UDP"} mode")
 
             // 4) Audio sink
+            lastAudioAtMs.set(SystemClock.elapsedRealtime())
             val track = buildTrack(hello.format) ?: throw Protocol.ProtocolException("unsupported audio format")
+            activeTrack = track
             var enhancer: LoudnessEnhancer? = null
             try {
                 if (loudnessGainMb > 0) {
@@ -170,8 +202,8 @@ class NetClient(
                 track.play()
 
                 // Data path: UDP receiver or TCP audio reader.
-                val udpTask = if (!tcpData) {
-                    launchUdp(session, track, hello)
+                val udpTask = if (!useTcpData) {
+                    launchUdp(session, track, hello, registrationCookie)
                 } else null
 
                 val statsTask = launchStats(output, hello)
@@ -181,16 +213,21 @@ class NetClient(
                         val (t, _, p) = Protocol.readFrame(input)
                         when (t) {
                             Protocol.TYPE_AUDIO -> {
-                                if (tcpData) {
+                                if (useTcpData) {
                                     val seq = Protocol.tcpAudioSeq(p)
                                     writePcm(track, seq, Protocol.tcpAudioPcm(p), hello.format)
-                                    emitPlaying(hello)
                                 }
                             }
                             Protocol.TYPE_PING -> {
-                                if (p.size == 8) Protocol.writeFrame(output, Protocol.TYPE_PONG, 0, p)
+                                if (p.size == 8) sendFrame(output, Protocol.TYPE_PONG, 0, p)
                             }
                             Protocol.TYPE_STATS -> {
+                                // No UDP audio for several seconds usually means a
+                                // filtered datagram path. Reconnect in TCP mode.
+                                if (!useTcpData && SystemClock.elapsedRealtime() - lastAudioAtMs.get() > 7_000) {
+                                    forceTcp = true
+                                    throw Protocol.ProtocolException("UDP unavailable — switching to TCP")
+                                }
                                 if (p.size == 8) {
                                     val sent = ByteBufferCompat.getLong(p)
                                     rttMs.set(SystemClock.elapsedRealtime() - sent)
@@ -207,40 +244,47 @@ class NetClient(
             } finally {
                 try { track.pause(); track.flush() } catch (_: Exception) {}
                 track.release()
+                activeTrack = null
                 runCatching { enhancer?.release() }
             }
         }
+        activeSocket = null
     }
 
     private fun launchStats(output: DataOutputStream, hello: Protocol.Hello): Job =
         scope.launch {
+            var nextProbe = 0L
             while (!stopped && isActive) {
-                try {
-                    val probe = ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                        .putLong(SystemClock.elapsedRealtime()).array()
-                    Protocol.writeFrame(output, Protocol.TYPE_STATS, 0, probe)
-                } catch (e: Exception) {
-                    Log.d(tag, "stats probe failed: ${e.message}")
+                val now = SystemClock.elapsedRealtime()
+                if (now >= nextProbe) {
+                    try {
+                        val probe = ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                            .putLong(now).array()
+                        sendFrame(output, Protocol.TYPE_STATS, 0, probe)
+                    } catch (e: Exception) {
+                        Log.d(tag, "stats probe failed: ${e.message}")
+                    }
+                    nextProbe = now + 3000L
                 }
-                delay(3000)
                 emitPlaying(hello)
+                delay(500L) // update UI twice per second, not for each packet
             }
         }
 
-    private fun launchUdp(session: Int, track: AudioTrack, hello: Protocol.Hello): Job =
+    private fun launchUdp(session: Int, track: AudioTrack, hello: Protocol.Hello, cookie: ByteArray): Job =
         scope.launch {
             DatagramSocket().use { sock ->
+                activeDatagram = sock
                 sock.reuseAddress = true
                 val addr = InetAddress.getByName(host)
-                val token = ByteBuffer.allocate(4)
-                    .order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                    .putInt(session).array()
+                val token = Protocol.udpRegistration(session, cookie)
 
                 // keepalive + receive loop
                 var lastKeepalive = 0L
                 val buf = ByteArray(2048)
                 val packet = DatagramPacket(buf, buf.size)
-                sock.soTimeout = 1000
+                sock.soTimeout = 20
+                val reorder = PacketReorder(window = 8, waitMs = 20L)
                 while (!stopped && isActive) {
                     val now = SystemClock.elapsedRealtime()
                     if (now - lastKeepalive >= 1000) {
@@ -248,32 +292,58 @@ class NetClient(
                         lastKeepalive = now
                     }
                     try {
+                        // DatagramPacket.length is overwritten with the size
+                        // received, so reset capacity before the next receive.
+                        packet.length = buf.size
                         sock.receive(packet)
                     } catch (_: SocketTimeoutException) {
+                        for ((seq, bytes) in reorder.tick(SystemClock.elapsedRealtime())) {
+                            writePcm(track, seq, bytes, hello.format)
+                        }
+                        lostPackets.set(reorder.lost)
                         continue
                     }
                     val parsed = Protocol.udpAudio(buf.copyOf(packet.length)) ?: continue
                     val (s, seq, pcm) = parsed
                     if (s != session) continue
                     // loss accounting
-                    val last = lastSeq.get()
-                    if (last >= 0) {
-                        val diff = (seq - last) and 0xFFFFFFFFL.toInt()
-                        if (diff in 2..8191) lostPackets.addAndGet((diff - 1).toLong())
+                    if (pcm.isEmpty() || pcm.size % hello.format.bytesPerFrame != 0) continue
+                    for ((packetSeq, bytes) in reorder.offer(seq, pcm, SystemClock.elapsedRealtime())) {
+                        writePcm(track, packetSeq, bytes, hello.format)
                     }
-                    lastSeq.set(seq)
-                    writePcm(track, seq, pcm, hello.format)
-                    emitPlaying(hello)
+                    lostPackets.set(reorder.lost)
                 }
             }
+            activeDatagram = null
         }
 
     /** Jitter-buffer style write: track buffer capacity bounds our latency. */
     private fun writePcm(track: AudioTrack, seq: Int, pcm: ByteArray, format: Protocol.AudioFormat) {
-        bytesReceived.addAndGet(pcm.size.toLong())
-        val capacityMs = track.bufferSizeInFrames * 1000 / format.sampleRate
-        bufferedMs.set(capacityMs.coerceAtMost(bufferMs * 2))
-        track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+        // Float AudioTrack requires a direct ByteBuffer (byte[] writes can
+        // return ERROR_BAD_VALUE). Handle short writes in either format.
+        var offset = 0
+        val direct = if (format.encoding == Protocol.Encoding.F32LE) {
+            ByteBuffer.allocateDirect(pcm.size).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
+                put(pcm)
+                flip()
+            }
+        } else null
+        while (offset < pcm.size && !stopped) {
+            val count = if (direct != null) {
+                track.write(direct, pcm.size - offset, AudioTrack.WRITE_BLOCKING)
+            } else {
+                track.write(pcm, offset, pcm.size - offset, AudioTrack.WRITE_BLOCKING)
+            }
+            if (count <= 0) throw Protocol.ProtocolException("AudioTrack write failed: $count")
+            offset += count
+            bytesReceived.addAndGet(count.toLong())
+            lastAudioAtMs.set(SystemClock.elapsedRealtime())
+        }
+        // Report actual queued duration rather than fixed buffer capacity.
+        val writtenFrames = bytesReceived.get() / format.bytesPerFrame
+        val playedFrames = track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
+        val queued = (writtenFrames - playedFrames).coerceIn(0L, track.bufferSizeInFrames.toLong())
+        bufferedMs.set((queued * 1000 / format.sampleRate).toInt())
     }
 
     private fun buildTrack(format: Protocol.AudioFormat): AudioTrack? {

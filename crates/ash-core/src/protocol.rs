@@ -27,14 +27,22 @@ pub const MAGIC: [u8; 4] = *b"ASR2";
 pub const PROTOCOL_VERSION: u16 = 2;
 /// Default TCP/UDP port (kept from the original project).
 pub const DEFAULT_PORT: u16 = 65530;
-/// Largest audio segment we put in one UDP datagram (1492 IPv4 MTU - IP 20 - UDP 8).
-pub const MTU_DATA_MAX: usize = 1464;
+/// Conservative PCM payload for IPv6 minimum MTU / common VPN paths.
+/// Datagram adds eight session/sequence bytes and UDP/IP headers.
+pub const MTU_DATA_MAX: usize = 1200;
 /// Server→client ping cadence.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
 /// A peer is dropped when nothing (pongs, stats, data) arrives within this window.
 pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(12);
 /// Hard cap on a single TCP frame payload (audio frames carry ~0.4 s of PCM at most).
 pub const MAX_PAYLOAD_LEN: usize = 4 * 1024 * 1024;
+/// Start: request audio over the reliable control channel.
+pub const START_FLAG_TCP_DATA: u8 = 0x01;
+/// Start: opt into an additional random 96-bit UDP registration cookie.
+/// Old ASR2 servers ignore the flag and return a 4-byte session instead.
+pub const START_FLAG_EXTENDED_REGISTRATION: u8 = 0x02;
+/// Number of extra bytes in the opt-in UDP registration proof.
+pub const REGISTRATION_COOKIE_LEN: usize = 12;
 
 /// PCM sample encoding on the wire. All multi-byte values are little endian.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -281,7 +289,11 @@ impl Hello {
         p.extend_from_slice(&self.block_ms.to_le_bytes());
         let mut name = self.name.as_bytes();
         if name.len() > 64 {
-            name = &name[..64];
+            let mut end = 64;
+            while !self.name.is_char_boundary(end) {
+                end -= 1;
+            }
+            name = &name[..end];
         }
         p.extend_from_slice(&(name.len() as u16).to_le_bytes());
         p.extend_from_slice(name);
@@ -313,9 +325,50 @@ pub fn start_frame(tcp_data: bool) -> Frame {
     Frame::new(FrameType::Start, if tcp_data { 1 } else { 0 }, Vec::new())
 }
 
-/// Build a `Started` frame carrying the session token.
+/// Build a `Started` frame carrying the legacy 32-bit session ID.
 pub fn started_frame(session: u32) -> Frame {
     Frame::new(FrameType::Started, 0, session.to_le_bytes().to_vec())
+}
+
+/// An ASR2-compatible extension: 4-byte ID followed by a 12-byte cookie.
+/// The cookie is used ONLY for UDP registration (not encryption).
+pub fn started_frame_with_cookie(session: u32, cookie: Option<&[u8; 12]>) -> Frame {
+    let mut payload = session.to_le_bytes().to_vec();
+    if let Some(secret) = cookie {
+        payload.extend_from_slice(secret);
+    }
+    Frame::new(FrameType::Started, 0, payload)
+}
+
+pub fn parse_started_session(payload: &[u8]) -> Result<(u32, Option<[u8; 12]>), ProtocolError> {
+    if payload.len() != 4 && payload.len() != 16 {
+        return Err(ProtocolError::BadFormat);
+    }
+    let session = u32::from_le_bytes(payload[..4].try_into().unwrap());
+    if session == 0 {
+        return Err(ProtocolError::BadFormat);
+    }
+    let cookie = if payload.len() == 16 {
+        Some(payload[4..16].try_into().unwrap())
+    } else {
+        None
+    };
+    Ok((session, cookie))
+}
+
+/// Same on-wire version as ASR2; older servers fall back to legacy Started.
+pub fn start_frame_extended(tcp_data: bool) -> Frame {
+    let flags = START_FLAG_EXTENDED_REGISTRATION | if tcp_data { START_FLAG_TCP_DATA } else { 0 };
+    Frame::new(FrameType::Start, flags, Vec::new())
+}
+
+/// Registration sent to the server on the UDP socket once per second.
+pub fn udp_registration_payload(session: u32, cookie: Option<&[u8; 12]>) -> Vec<u8> {
+    let mut data = session.to_le_bytes().to_vec();
+    if let Some(secret) = cookie {
+        data.extend_from_slice(secret);
+    }
+    data
 }
 
 /// Build a `Ping` frame carrying a server-clock timestamp.
@@ -464,6 +517,21 @@ mod tests {
         assert_eq!((s, q, pcm.len()), (7, 42, 10));
         let s = parse_udp_session(&7u32.to_le_bytes()).unwrap();
         assert_eq!(s, 7);
+    }
+
+    #[test]
+    fn extended_registration_roundtrip_and_legacy_compatibility() {
+        let cookie = [0xA5u8; REGISTRATION_COOKIE_LEN];
+        let legacy = started_frame(7);
+        assert_eq!(parse_started_session(&legacy.payload).unwrap(), (7, None));
+        let extended = started_frame_with_cookie(7, Some(&cookie));
+        assert_eq!(
+            parse_started_session(&extended.payload).unwrap(),
+            (7, Some(cookie))
+        );
+        assert_eq!(udp_registration_payload(7, Some(&cookie)), extended.payload);
+        assert!(parse_started_session(&extended.payload[..8]).is_err());
+        assert_eq!(start_frame_extended(true).flags, 3);
     }
 
     #[test]

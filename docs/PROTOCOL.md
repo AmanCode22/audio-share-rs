@@ -26,8 +26,8 @@ Header is 12 bytes; max payload 4 MiB.
 | type | name | direction | payload |
 |---|---|---|---|
 | 1 | `Hello` | server → client | audio format + block ms + name (below) |
-| 2 | `Start` | client → server | empty; flags bit 0 = request audio over TCP |
-| 3 | `Started` | server → client | `session` u32 |
+| 2 | `Start` | client → server | empty; bit 0 = TCP audio, bit 1 = extended UDP registration |
+| 3 | `Started` | server → client | `session` u32; plus 12-byte cookie when bit 1 requested |
 | 4 | `Audio` | server → client (TCP mode) | `seq` u32 + PCM bytes |
 | 5 | `Ping` | server → client | server-clock timestamp u64 |
 | 6 | `Pong` | client → server | echoed timestamp u64 |
@@ -50,7 +50,7 @@ Header is 12 bytes; max payload 4 MiB.
 Client → server (registration + keep-alive, every 1 s):
 
 ```
-session u32
+session u32 [| registration_cookie:12 bytes when extended]
 ```
 
 Server → client (audio):
@@ -59,7 +59,8 @@ Server → client (audio):
 session u32 | seq u32 | PCM...
 ```
 
-Datagrams are sized to fit one MTU (payload ≤ 1464 bytes) and snapped to
+Audio PCM is segmented into up to 1200-byte chunks to reduce IPv6/VPN
+fragmentation and is snapped to
 sample-frame boundaries. `seq` counts segments and is used for loss
 accounting. The client must send its token from the socket it will receive
 on; the server refreshes the endpoint on every datagram.
@@ -73,7 +74,7 @@ sequenceDiagram
 
     C->>S: TCP connect
     S-->>C: Hello (format, block_ms, name)
-    C->>S: Start (flags: tcp_data?)
+    C->>S: Start (flags: tcp_data?, extended-registration?)
     S-->>C: Started (session token)
     par
         loop every 3 s
@@ -91,6 +92,9 @@ sequenceDiagram
 
 ## Semantics
 
+- New clients use a 12-byte random cookie for UDP registration, while
+  older ASR2 clients keep using the original 4-byte session ID. See
+  [the compatible 2.1 extension](PROTOCOL_V2_1.md). The cookie is **not encryption**.
 - The server pings every 3 s and drops a peer after 12 s of silence.
 - PCM is always interleaved, little endian, in the negotiated encoding.
 - TCP-data mode is byte-equivalent to UDP mode (same seq numbering);

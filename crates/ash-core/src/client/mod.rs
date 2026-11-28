@@ -4,6 +4,7 @@
 //! Includes automatic reconnection with backoff, sequence-based loss
 //! accounting and RTT probing — improvements over the original client.
 
+pub mod reorder;
 pub mod resample;
 pub mod sink;
 
@@ -113,6 +114,11 @@ impl SeqTracker {
     fn track(&mut self, seq: u32) {
         if let Some(last) = self.last {
             let diff = seq.wrapping_sub(last);
+            // Reordered/duplicate packets must not move the sequence
+            // baseline backwards and inflate loss in the next interval.
+            if diff == 0 || diff >= (1u32 << 31) {
+                return;
+            }
             if diff > 1 && diff < 8192 {
                 self.lost += (diff - 1) as u64;
             }
@@ -162,12 +168,14 @@ async fn session_loop(
     let bytes_received = Arc::new(AtomicU64::new(0));
     let mut reconnects = 0u32;
     let mut backoff = Duration::from_secs(1);
+    let mut fallback_tcp = false;
     let mut current_sink: Option<(AudioFormat, SharedSink)> = None;
     let mut stats = ClientStats::default();
 
     while !stop.load(Ordering::Relaxed) {
         match run_once(
             &cfg,
+            cfg.tcp_data || fallback_tcp,
             &stop,
             &writer_slot,
             factory.as_ref(),
@@ -184,6 +192,17 @@ async fn session_loop(
                 stats.last_error = Some(format!("{e:#}"));
                 let _ = stats_tx.send(Arc::new(stats.clone()));
                 tracing::warn!("client disconnected: {e:#}");
+                if !cfg.tcp_data && !fallback_tcp && e.to_string().contains("UDP audio timeout") {
+                    tracing::warn!(
+                        "UDP not delivering audio; falling back to TCP for this session"
+                    );
+                    fallback_tcp = true;
+                    backoff = Duration::from_millis(150);
+                } else if stats.connected_since_ms > 0
+                    && crate::server::now_ms().saturating_sub(stats.connected_since_ms) > 30_000
+                {
+                    backoff = Duration::from_secs(1);
+                }
                 // Rebuild the sink next attempt (playback state is dead).
                 if let Some((_, old)) = current_sink.take() {
                     old.lock().unwrap().shutdown();
@@ -246,7 +265,9 @@ pub fn discover_servers(timeout: Duration) -> Result<Vec<DiscoveredServer>> {
                 }
             }
             Ok(_) => {}
-            Err(_) => break, // recv timeout
+            // Ordinary 250-ms timeout is expected. Keep browsing until the
+            // requested deadline so slow Wi-Fi/mDNS responses are discoverable.
+            Err(_) => std::thread::sleep(Duration::from_millis(25)),
         }
     }
     let _ = daemon.stop_browse("_audiosharers._tcp.local.");
@@ -262,6 +283,7 @@ async fn stop_changed(stop: &AtomicBool) {
 #[allow(clippy::too_many_arguments)]
 async fn run_once(
     cfg: &ClientConfig,
+    tcp_data: bool,
     stop: &AtomicBool,
     writer_slot: &SharedWriter,
     factory: &dyn SinkFactory,
@@ -278,19 +300,8 @@ async fn run_once(
     stream.set_nodelay(true)?;
     let (mut rd, mut wr) = stream.into_split();
 
-    let (wtx, mut wrx) = tsc::channel::<Arc<Vec<u8>>>(512);
-    // Publish the live writer so ClientHandle::stop() can send a Stop frame.
-    *writer_slot.lock().unwrap() = Some(wtx.clone());
-    // Local writer task feeding the socket.
-    let writer_task = tokio::spawn(async move {
-        while let Some(bytes) = wrx.recv().await {
-            if wr.write_all(&bytes).await.is_err() {
-                break;
-            }
-        }
-        let _ = wr.shutdown().await;
-    });
-
+    // Keep the write half local for the handshake; spawning a writer
+    // before validation leaks the writer/slot on early handshake errors.
     async fn read_frame(
         rd: &mut tokio::net::tcp::OwnedReadHalf,
         timeout: Duration,
@@ -346,18 +357,38 @@ async fn run_once(
     let sink = Arc::clone(&current_sink.as_ref().unwrap().1);
 
     // 3) Start
-    let start = protocol::start_frame(cfg.tcp_data);
-    wtx.send(Arc::new(start.encode()))
+    let start = protocol::start_frame_extended(tcp_data);
+    wr.write_all(&start.encode())
         .await
-        .context("writer closed")?;
-    let started = read_frame(&mut rd, Duration::from_secs(5)).await?;
-    if started.ftype != FrameType::Started {
-        bail!("expected Started, got {:?}", started.ftype);
-    }
-    let session = u32::from_le_bytes(started.payload[..4].try_into().context("short session")?);
+        .context("start handshake failed")?;
+    // Control frames can race with Started, especially on busy hosts.
+    let (session, registration_cookie) = loop {
+        let frame = read_frame(&mut rd, Duration::from_secs(5)).await?;
+        match frame.ftype {
+            FrameType::Started => {
+                break protocol::parse_started_session(&frame.payload)?;
+            }
+            FrameType::Ping if frame.payload.len() == 8 => {
+                wr.write_all(&Frame::new(FrameType::Pong, 0, frame.payload).encode())
+                    .await?;
+            }
+            FrameType::Stop => bail!("server stopped during handshake"),
+            _ => continue,
+        }
+    };
+    let (wtx, mut wrx) = tsc::channel::<Arc<Vec<u8>>>(512);
+    *writer_slot.lock().unwrap() = Some(wtx.clone());
+    let writer_task = tokio::spawn(async move {
+        while let Some(bytes) = wrx.recv().await {
+            if wr.write_all(&bytes).await.is_err() {
+                break;
+            }
+        }
+        let _ = wr.shutdown().await;
+    });
     tracing::info!(
         "playing — session {session}, {} mode",
-        if cfg.tcp_data { "TCP" } else { "UDP" }
+        if tcp_data { "TCP" } else { "UDP" }
     );
 
     stats.connected = true;
@@ -369,17 +400,33 @@ async fn run_once(
 
     let idle_timeout = Duration::from_secs(15);
     let tracker = Arc::new(Mutex::new(SeqTracker::default()));
+    let last_udp_audio = Arc::new(AtomicU64::new(crate::server::now_ms()));
     let rtt: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
 
     // 4) UDP data path (only when TCP audio is not requested)
     let mut udp_task: Option<tokio::task::JoinHandle<()>> = None;
-    if !cfg.tcp_data {
+    if !tcp_data {
         let sink = Arc::clone(&sink);
         let received = Arc::clone(bytes_received);
+        let udp_tracker = Arc::clone(&tracker);
         let host = cfg.host.clone();
         let port = cfg.port;
+        let bpf = hello.format.bytes_per_frame();
+        let last_udp = Arc::clone(&last_udp_audio);
         udp_task = Some(tokio::spawn(async move {
-            if let Err(e) = udp_loop(host, port, session, sink, received).await {
+            if let Err(e) = udp_loop(
+                host,
+                port,
+                session,
+                registration_cookie,
+                bpf,
+                sink,
+                received,
+                udp_tracker,
+                last_udp,
+            )
+            .await
+            {
                 tracing::debug!("udp loop ended: {e:#}");
             }
         }));
@@ -432,8 +479,14 @@ async fn run_once(
         )
     };
 
+    let mut watchdog = tokio::time::interval(Duration::from_secs(1));
     let result: Result<()> = loop {
         tokio::select! {
+            _ = watchdog.tick(), if !tcp_data => {
+                if crate::server::now_ms().saturating_sub(last_udp_audio.load(Ordering::Relaxed)) > 8000 {
+                    break Err(anyhow::anyhow!("UDP audio timeout"));
+                }
+            }
             _ = stop_changed(stop) => {
                 let _ = wtx.send(Arc::new(Frame::new(FrameType::Stop, 0, Vec::new()).encode())).await;
                 break Ok(());
@@ -441,7 +494,10 @@ async fn run_once(
             r = read_frame(&mut rd, idle_timeout) => match r {
                 Ok(frame) => match frame.ftype {
                     FrameType::Audio => {
-                        let (seq, pcm) = protocol::parse_tcp_audio(&frame.payload)?;
+                        let (seq, pcm) = match protocol::parse_tcp_audio(&frame.payload) {
+                            Ok(audio) => audio,
+                            Err(e) => break Err(e.into()),
+                        };
                         tracker.lock().unwrap().track(seq);
                         bytes_received.fetch_add(pcm.len() as u64, Ordering::Relaxed);
                         sink.lock().unwrap().push(seq, pcm);
@@ -484,7 +540,7 @@ async fn run_once(
     // closure — otherwise cleanup deadlocks and stats never publish the error.
     *writer_slot.lock().unwrap() = None;
     drop(wtx);
-    let _ = writer_task.await;
+    let _ = tokio::time::timeout(Duration::from_millis(500), writer_task).await;
     result
 }
 
@@ -492,8 +548,11 @@ async fn udp_loop(
     host: String,
     port: u16,
     session: u32,
+    registration_cookie: Option<[u8; 12]>,
+    bytes_per_frame: usize,
     sink: SharedSink,
     received: Arc<AtomicU64>,
+    tracker: Arc<Mutex<SeqTracker>>,
 ) -> Result<()> {
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
     sock.connect((host.as_str(), port)).await?;
@@ -504,11 +563,20 @@ async fn udp_loop(
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut buf = vec![0u8; 2048];
-    let mut tracker = SeqTracker::default();
+    let registration = protocol::udp_registration_payload(session, registration_cookie.as_ref());
+    let mut order = reorder::ReorderBuffer::new(8, Duration::from_millis(20));
+    let mut flush = tokio::time::interval(Duration::from_millis(10));
+    flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            _ = flush.tick() => {
+                for (seq, pcm) in order.tick() {
+                    tracker.lock().unwrap().track(seq);
+                    sink.lock().unwrap().push(seq, &pcm);
+                }
+            }
             _ = keepalive.tick() => {
-                if sock.send(&session.to_le_bytes()).await.is_err() {
+                if sock.send(&registration).await.is_err() {
                     bail!("udp send failed");
                 }
             }
@@ -518,9 +586,13 @@ async fn udp_loop(
                     if s != session {
                         continue;
                     }
-                    tracker.track(seq);
+                    if pcm.is_empty() || pcm.len() % bytes_per_frame != 0 { continue; }
                     received.fetch_add(pcm.len() as u64, Ordering::Relaxed);
-                    sink.lock().unwrap().push(seq, pcm);
+                    last_udp.store(crate::server::now_ms(), Ordering::Relaxed);
+                    for (seq, pcm) in order.push(seq, pcm) {
+                        tracker.lock().unwrap().track(seq);
+                        sink.lock().unwrap().push(seq, &pcm);
+                    }
                 }
                 Ok(_) => continue,
                 Err(e) => bail!("udp recv: {e}"),

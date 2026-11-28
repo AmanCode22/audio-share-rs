@@ -9,6 +9,8 @@ pub mod sine;
 
 #[cfg(feature = "audio")]
 pub mod cpal_in;
+#[cfg(all(feature = "audio", target_os = "linux"))]
+pub mod pulse_loop;
 #[cfg(all(feature = "audio", target_os = "windows"))]
 pub mod wasapi_loop;
 
@@ -99,7 +101,19 @@ pub fn open_capturer(
                     encoding,
                 )?))
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "linux")]
+            {
+                match device {
+                    // The default CPAL input is a microphone. Desktop audio
+                    // must come from the default output sink's monitor source.
+                    None => Ok(Box::new(pulse_loop::PulseLoopCapturer::new(encoding)?)),
+                    Some(name) => Ok(Box::new(cpal_in::CpalCapturer::input(
+                        Some(name.clone()),
+                        encoding,
+                    )?)),
+                }
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
             {
                 Ok(Box::new(cpal_in::CpalCapturer::input(
                     device.clone(),

@@ -95,6 +95,8 @@ pub struct ServerStats {
 struct Peer {
     addr: SocketAddr,
     udp: Option<SocketAddr>,
+    /// None for legacy clients, random 96-bit proof for enhanced peers.
+    cookie: Option<[u8; 12]>,
     audio_tx: Option<tsc::Sender<Arc<Vec<u8>>>>,
     /// Signalling channel used to terminate the session on timeout.
     kill: Option<tsc::Sender<()>>,
@@ -176,7 +178,21 @@ impl ServerHandle {
     /// Start capturing and accepting clients. Must be called from inside a
     /// tokio runtime.
     pub async fn start(cfg: ServerConfig) -> Result<Self> {
+        if !(5..=200).contains(&cfg.block_ms) {
+            bail!("block interval must be between 5 and 200 ms");
+        }
         let bind = SocketAddr::new(cfg.host, cfg.port);
+        // Reserve both ports before starting audio capture. With port=0, UDP
+        // must bind to the *actual* TCP port, not another ephemeral port.
+        let listener = TcpListener::bind(bind)
+            .await
+            .with_context(|| format!("TCP bind {bind} failed"))?;
+        let actual = listener.local_addr()?;
+        let udp_sock = Arc::new(
+            UdpSocket::bind(actual)
+                .await
+                .with_context(|| format!("UDP bind {actual} failed"))?,
+        );
 
         // --- capture source -------------------------------------------------
         let mut capturer =
@@ -210,20 +226,6 @@ impl ServerHandle {
                 }
             })?;
 
-        // --- TCP listener ---------------------------------------------------
-        let listener = TcpListener::bind(bind)
-            .await
-            .with_context(|| format!("TCP bind {bind} failed"))?;
-        // Single UDP socket for both registration and audio data — clients
-        // connect to this exact address, so data must originate from it.
-        let udp_sock = Arc::new(
-            UdpSocket::bind(bind)
-                .await
-                .with_context(|| format!("UDP bind {bind} failed"))?,
-        );
-        // TCP and UDP must share the same port number (protocol requirement);
-        // this is guaranteed whenever a concrete port is configured.
-        let actual = listener.local_addr()?;
         // --- shared state ---------------------------------------------------
         let (stats_tx, stats_rx) = watch::channel(Arc::new(ServerStats {
             running: true,
@@ -275,7 +277,8 @@ impl ServerHandle {
                                 let shared = Arc::clone(&shared);
                                 let shutdown_rx = shutdown_rx.clone();
                                 let name = name.clone();
-                                let (wtx, wrx) = tsc::channel::<Arc<Vec<u8>>>(1024);
+                                // Keep the per-peer backlog short; reconnect rather than playing stale audio.
+                                 let (wtx, wrx) = tsc::channel::<Arc<Vec<u8>>>(96);
                                 let (kill_tx, kill_rx) = tsc::channel::<()>(1);
                                 tokio::spawn(async move {
                                     run_session(
@@ -312,6 +315,14 @@ impl ServerHandle {
                                 ]);
                                 let mut peers = shared.peers.lock().unwrap();
                                 if let Some(peer) = peers.get_mut(&session) {
+                                    // A guessed 32-bit session must never be
+                                    // enough to redirect a modern receiver.
+                                    // Also refuse traffic from a different IP
+                                    // than the authenticated TCP connection.
+                                    if from.ip() != peer.addr.ip() { continue; }
+                                    if let Some(cookie) = peer.cookie {
+                                        if n != 16 || buf[4..16] != cookie { continue; }
+                                    } else if n != 4 { continue; }
                                     peer.udp = Some(from);
                                     peer.last_seen_ms = now_ms();
                                     } else {
@@ -344,28 +355,30 @@ impl ServerHandle {
                         _ = wait_shutdown(&mut shutdown_rx) => break,
                         r = tokio::time::timeout(block_dur, bcast_rx.recv()) => match r {
                             Ok(Ok(bytes)) => bytes,
-                            Ok(Err(_)) => break, // capture bridge gone
+                            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))) => {
+                                shared.udp_drops.fetch_add(skipped, Ordering::Relaxed);
+                                continue; // do not kill the stream on a short burst
+                            }
+                            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
                             Err(_elapsed) => Arc::clone(&silence), // silence fill
                         }
                     };
-                    seq = seq.wrapping_add(1);
                     // Split into MTU-sized, frame-aligned segments.
+                    // Sequence numbers count packets, NOT capture blocks.
+                    // A 20-ms stereo PCM block usually needs multiple UDP
+                    // datagrams, so incrementing once per block overlaps them.
                     let bytes: &[u8] = &chunk;
                     let mut segments: Vec<(u32, &[u8])> = Vec::new();
                     let mut off = 0usize;
-                    let mut sub = 0u32;
                     while off < bytes.len() {
                         let mut end = off + (((off + step).min(bytes.len()) - off) / bpf) * bpf;
                         if end == off {
                             end = (off + bpf).min(bytes.len());
                         }
-                        let s = seq.wrapping_add(sub);
+                        let s = seq;
+                        seq = seq.wrapping_add(1);
                         segments.push((s, &bytes[off..end]));
-                        sub = sub.wrapping_add(1);
                         off = end;
-                        if sub > 4096 {
-                            break;
-                        }
                     }
                     let datagrams: Vec<(SocketAddr, Vec<u8>)> = {
                         let peers = shared.peers.lock().unwrap();
@@ -400,7 +413,9 @@ impl ServerHandle {
                     {
                         let mut peers = shared.peers.lock().unwrap();
                         for p in peers.values_mut() {
-                            p.sent_bytes += bytes.len() as u64;
+                            if p.tcp_data || p.udp.is_some() {
+                                p.sent_bytes += bytes.len() as u64;
+                            }
                         }
                     }
                 }
@@ -482,7 +497,10 @@ impl ServerHandle {
 
         // --- mDNS advertisement ---------------------------------------------
         let mdns = if cfg.mdns {
-            match register_mdns(&cfg) {
+            // Advertise the actual TCP port (also needed for ephemeral binds).
+            let mut advertised = cfg.clone();
+            advertised.port = actual.port();
+            match register_mdns(&advertised) {
                 Ok(v) => Some(v),
                 Err(e) => {
                     tracing::warn!("mDNS registration failed: {e}");
@@ -577,7 +595,10 @@ async fn run_session(
     // writer task: serialize all outgoing frames
     let writer = tokio::spawn(async move {
         while let Some(bytes) = wrx.recv().await {
-            if wr.write_all(&bytes).await.is_err() {
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(5), wr.write_all(&bytes)).await,
+                Ok(Ok(_))
+            ) {
                 break;
             }
         }
@@ -608,9 +629,9 @@ async fn run_session(
         let read = tokio::select! {
             _ = wait_shutdown(&mut shutdown_rx) => break,
             _ = kill_rx.recv() => break,
-            r = rd.read_exact(&mut head) => r,
+            r = tokio::time::timeout(Duration::from_secs(15), rd.read_exact(&mut head)) => r,
         };
-        if read.is_err() {
+        if !matches!(read, Ok(Ok(_))) {
             break;
         }
         let mut framed = head.to_vec();
@@ -619,7 +640,10 @@ async fn run_session(
             break;
         }
         let mut payload = vec![0u8; len];
-        if rd.read_exact(&mut payload).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(15), rd.read_exact(&mut payload)).await,
+            Ok(Ok(_))
+        ) {
             break;
         }
         framed.extend_from_slice(&payload);
@@ -629,22 +653,41 @@ async fn run_session(
         };
         match frame.ftype {
             FrameType::Start => {
-                let tcp_data = frame.flags & 1 != 0;
+                let tcp_data = frame.flags & protocol::START_FLAG_TCP_DATA != 0;
+                let cookie = if frame.flags & protocol::START_FLAG_EXTENDED_REGISTRATION != 0 {
+                    Some(rand::random::<[u8; 12]>())
+                } else {
+                    None
+                };
                 // pick a fresh unique session token
                 let mut s = rand::random::<u32>();
                 while s == 0 {
                     s = rand::random::<u32>();
                 }
                 {
+                    // Check session uniqueness and queue Started while under
+                    // one lock; two simultaneous handshakes cannot reserve
+                    // the same random 32-bit ID anymore.
                     let mut peers = shared.peers.lock().unwrap();
                     while peers.contains_key(&s) {
                         s = rand::random::<u32>();
+                        if s == 0 {
+                            s = rand::random::<u32>();
+                        }
+                    }
+                    // The queue is empty during handshake. Do not await while
+                    // holding the peers lock.
+                    let started =
+                        Arc::new(protocol::started_frame_with_cookie(s, cookie.as_ref()).encode());
+                    if wtx.try_send(started).is_err() {
+                        break 'outer;
                     }
                     peers.insert(
                         s,
                         Peer {
                             addr,
                             udp: None,
+                            cookie,
                             audio_tx: Some(wtx.clone()),
                             kill: Some(kill_tx.clone()),
                             tcp_data,
@@ -661,10 +704,6 @@ async fn run_session(
                 session = Some(s);
                 tracing::info!("peer registered: session {s} tcp://{addr} tcp-data={tcp_data}");
                 shared.publish();
-                let started = Arc::new(protocol::started_frame(s).encode());
-                if wtx.send(started).await.is_err() {
-                    break 'outer;
-                }
             }
             FrameType::Pong => {
                 if frame.payload.len() == 8 {
@@ -706,7 +745,14 @@ async fn run_session(
         shared.publish();
     }
     drop(wtx);
-    let _ = writer.await;
+    let mut writer = writer;
+    if tokio::time::timeout(Duration::from_millis(500), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+        let _ = writer.await;
+    }
 }
 
 fn register_mdns(cfg: &ServerConfig) -> Result<(mdns_sd::ServiceDaemon, String)> {

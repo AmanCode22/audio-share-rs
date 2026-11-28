@@ -51,12 +51,15 @@ class PlaybackService : Service() {
                     volume = volume,
                     loudnessGainMb = loudness,
                 ) { state ->
+                    // Do not call stopSelf() from the previous client's Idle
+                    // callback: replacing a connection also stops the old client.
                     PlayerStateBus.publish(state)
-                    if (state is PlayerState.Idle) stopSelf()
                 }.also { it.start() }
             }
         }
-        return START_STICKY
+        // Every start requires connection parameters; do not ask Android
+        // to restart this service with a null intent after process death.
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
