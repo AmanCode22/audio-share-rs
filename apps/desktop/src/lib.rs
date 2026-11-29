@@ -43,6 +43,7 @@ pub struct ServerOptionsDto {
     pub device: Option<String>,
     /// "s16" | "f32"
     pub encoding: String,
+    #[serde(alias = "blockMs")]
     pub block_ms: u32,
     pub name: String,
     pub mdns: bool,
@@ -52,8 +53,11 @@ pub struct ServerOptionsDto {
 pub struct ClientOptionsDto {
     pub host: String,
     pub port: u16,
+    #[serde(alias = "tcpData")]
     pub tcp_data: bool,
+    #[serde(alias = "outputDevice")]
     pub output_device: Option<String>,
+    #[serde(alias = "bufferMs")]
     pub buffer_ms: u32,
     pub volume: f32,
 }
@@ -98,6 +102,43 @@ pub struct DiscoveredDto {
     pub name: String,
     pub host: String,
     pub port: u16,
+}
+
+#[cfg(test)]
+mod desktop_options_tests {
+    use super::*;
+
+    #[test]
+    fn server_accepts_snake_and_camel_case_block_size() {
+        for key in ["block_ms", "blockMs"] {
+            let mut input = serde_json::json!({
+                "host": null, "port": 65530, "source": "sine",
+                "device": null, "encoding": "s16", "name": "test", "mdns": false
+            });
+            input[key] = serde_json::json!(20);
+            let opts: ServerOptionsDto = serde_json::from_value(input).unwrap();
+            assert_eq!(opts.block_ms, 20);
+        }
+    }
+
+    #[test]
+    fn client_accepts_snake_and_camel_case_options() {
+        for (tcp, output, buffer) in [
+            ("tcp_data", "output_device", "buffer_ms"),
+            ("tcpData", "outputDevice", "bufferMs"),
+        ] {
+            let mut input = serde_json::json!({
+                "host": "127.0.0.1", "port": 65530, "volume": 1.0
+            });
+            input[tcp] = serde_json::json!(false);
+            input[output] = serde_json::Value::Null;
+            input[buffer] = serde_json::json!(120);
+            let opts: ClientOptionsDto = serde_json::from_value(input).unwrap();
+            assert!(!opts.tcp_data);
+            assert_eq!(opts.output_device, None);
+            assert_eq!(opts.buffer_ms, 120);
+        }
+    }
 }
 
 #[derive(Serialize, Clone)]

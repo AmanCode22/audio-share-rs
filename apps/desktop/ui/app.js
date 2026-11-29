@@ -76,7 +76,7 @@ $('srv-start').onclick = async () => {
       host: $('srv-host').value === '0.0.0.0' ? null : $('srv-host').value,
       port: portOf('srv-port'), source: $('srv-source').value,
       device: $('srv-device').value || null, encoding: $('srv-encoding').value,
-      blockMs: Number($('srv-block').value), name: $('srv-name').value.trim() || 'AudioShare-RS',
+      block_ms: Number($('srv-block').value), name: $('srv-name').value.trim() || 'AudioShare-RS',
       mdns: $('srv-mdns').checked,
     }});
   } catch (e) { message('srv-error', `Unable to share audio: ${e}`); }
@@ -118,9 +118,9 @@ $('cli-start').onclick = async () => {
     const host = $('cli-host').value.trim();
     if (!host) throw Error('Enter a host address or select a discovered device');
     await invoke('client_start', { opts: {
-      host, port: portOf('cli-port'), tcpData: $('cli-tcp').checked,
-      outputDevice: $('cli-device').value || null,
-      bufferMs: Number($('cli-buffer').value), volume: Number($('cli-volume').value) / 100,
+      host, port: portOf('cli-port'), tcp_data: $('cli-tcp').checked,
+      output_device: $('cli-device').value || null,
+      buffer_ms: Number($('cli-buffer').value), volume: Number($('cli-volume').value) / 100,
     }});
     clientRequested = true;
     $('cl-msg').textContent = `Connecting to ${host}…`;
