@@ -66,6 +66,8 @@ class NetClient(
     private var job: Job? = null
 
     private val bytesReceived = AtomicLong(0)
+    /** Bytes written to AudioTrack, excluding network packets skipped to catch up. */
+    private val writtenBytes = AtomicLong(0)
     private val lostPackets = AtomicLong(0)
     private val rttMs = AtomicLong(-1)
     private val lastSeq = AtomicInteger(-1)
@@ -144,6 +146,7 @@ class NetClient(
     private fun runOnce() {
         val useTcpData = tcpData || forceTcp
         bytesReceived.set(0)
+        writtenBytes.set(0)
         lostPackets.set(0)
         lastSeq.set(-1)
         rttMs.set(-1)
@@ -201,9 +204,18 @@ class NetClient(
                 }
                 track.play()
 
+                // Separate network reception from blocking Android audio output.
+                // Keep a short freshness-first buffer to prevent delayed playback
+                // after a slow AudioTrack write or scheduling hiccup.
+                val queueMs = (bufferMs / 2).coerceIn(30, 80)
+                val queuePackets = (hello.format.bytesPerSecond.toLong() * queueMs /
+                    (1000L * Protocol.MTU_DATA_MAX)).toInt().coerceIn(4, 16)
+                val audioQueue = LatestAudioQueue(queuePackets)
+                val writer = startPlaybackWriter(track, hello.format, audioQueue)
+
                 // Data path: UDP receiver or TCP audio reader.
                 val udpTask = if (!useTcpData) {
-                    launchUdp(session, track, hello, registrationCookie)
+                    launchUdp(session, audioQueue, hello, registrationCookie)
                 } else null
 
                 val statsTask = launchStats(output, hello)
@@ -215,7 +227,12 @@ class NetClient(
                             Protocol.TYPE_AUDIO -> {
                                 if (useTcpData) {
                                     val seq = Protocol.tcpAudioSeq(p)
-                                    writePcm(track, seq, Protocol.tcpAudioPcm(p), hello.format)
+                                    val pcm = Protocol.tcpAudioPcm(p)
+                                    if (pcm.isNotEmpty() && pcm.size % hello.format.bytesPerFrame == 0) {
+                                        bytesReceived.addAndGet(pcm.size.toLong())
+                                        lastAudioAtMs.set(SystemClock.elapsedRealtime())
+                                        audioQueue.offer(seq, pcm)
+                                    }
                                 }
                             }
                             Protocol.TYPE_PING -> {
@@ -240,6 +257,15 @@ class NetClient(
                 } finally {
                     udpTask?.cancel()
                     statsTask.cancel()
+                    // A pause releases a blocked AudioTrack.write, then
+                    // the writer exits before the AudioTrack is released.
+                    audioQueue.clear()
+                    runCatching { track.pause() }
+                    writer.interrupt()
+                    runCatching { writer.join(1500L) }
+                    if (audioQueue.droppedPackets() > 0) {
+                        Log.w(tag, "Dropped ${audioQueue.droppedPackets()} stale playback packets")
+                    }
                 }
             } finally {
                 try { track.pause(); track.flush() } catch (_: Exception) {}
@@ -271,7 +297,7 @@ class NetClient(
             }
         }
 
-    private fun launchUdp(session: Int, track: AudioTrack, hello: Protocol.Hello, cookie: ByteArray): Job =
+    private fun launchUdp(session: Int, queue: LatestAudioQueue, hello: Protocol.Hello, cookie: ByteArray): Job =
         scope.launch {
             DatagramSocket().use { sock ->
                 activeDatagram = sock
@@ -298,7 +324,7 @@ class NetClient(
                         sock.receive(packet)
                     } catch (_: SocketTimeoutException) {
                         for ((seq, bytes) in reorder.tick(SystemClock.elapsedRealtime())) {
-                            writePcm(track, seq, bytes, hello.format)
+                            queue.offer(seq, bytes)
                         }
                         lostPackets.set(reorder.lost)
                         continue
@@ -308,8 +334,10 @@ class NetClient(
                     if (s != session) continue
                     // loss accounting
                     if (pcm.isEmpty() || pcm.size % hello.format.bytesPerFrame != 0) continue
+                    bytesReceived.addAndGet(pcm.size.toLong())
+                    lastAudioAtMs.set(SystemClock.elapsedRealtime())
                     for ((packetSeq, bytes) in reorder.offer(seq, pcm, SystemClock.elapsedRealtime())) {
-                        writePcm(track, packetSeq, bytes, hello.format)
+                        queue.offer(packetSeq, bytes)
                     }
                     lostPackets.set(reorder.lost)
                 }
@@ -317,7 +345,33 @@ class NetClient(
             activeDatagram = null
         }
 
-    /** Jitter-buffer style write: track buffer capacity bounds our latency. */
+    /** Keep AudioTrack writes off the UDP receive coroutine. */
+    private fun startPlaybackWriter(
+        track: AudioTrack,
+        format: Protocol.AudioFormat,
+        queue: LatestAudioQueue,
+    ): Thread = Thread({
+        while (!stopped && !Thread.currentThread().isInterrupted) {
+            try {
+                val packet = queue.poll(50L) ?: continue
+                writePcm(track, packet.first, packet.second, format)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            } catch (e: Exception) {
+                if (!stopped) {
+                    Log.e(tag, "Android audio output failed", e)
+                    runCatching { activeSocket?.close() }
+                }
+                break
+            }
+        }
+    }, "ash-audio-output").apply {
+        isDaemon = true
+        start()
+    }
+
+    /** Write complete PCM frames on the dedicated audio thread. */
     private fun writePcm(track: AudioTrack, seq: Int, pcm: ByteArray, format: Protocol.AudioFormat) {
         // Float AudioTrack requires a direct ByteBuffer (byte[] writes can
         // return ERROR_BAD_VALUE). Handle short writes in either format.
@@ -328,7 +382,7 @@ class NetClient(
                 flip()
             }
         } else null
-        while (offset < pcm.size && !stopped) {
+        while (offset < pcm.size && !stopped && !Thread.currentThread().isInterrupted) {
             val count = if (direct != null) {
                 track.write(direct, pcm.size - offset, AudioTrack.WRITE_BLOCKING)
             } else {
@@ -336,11 +390,10 @@ class NetClient(
             }
             if (count <= 0) throw Protocol.ProtocolException("AudioTrack write failed: $count")
             offset += count
-            bytesReceived.addAndGet(count.toLong())
-            lastAudioAtMs.set(SystemClock.elapsedRealtime())
+            writtenBytes.addAndGet(count.toLong())
         }
         // Report actual queued duration rather than fixed buffer capacity.
-        val writtenFrames = bytesReceived.get() / format.bytesPerFrame
+        val writtenFrames = writtenBytes.get() / format.bytesPerFrame
         val playedFrames = track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
         val queued = (writtenFrames - playedFrames).coerceIn(0L, track.bufferSizeInFrames.toLong())
         bufferedMs.set((queued * 1000 / format.sampleRate).toInt())

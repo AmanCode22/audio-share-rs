@@ -210,7 +210,8 @@ impl ServerHandle {
         drop(chunk_tx); // only the capturer holds a sender now
 
         // capturer thread -> block-aligned chunks -> broadcast
-        let (bcast_tx, bcast_rx) = broadcast::channel::<Arc<Vec<u8>>>(256);
+        // Bound stale capture backlog to ~16 blocks rather than several seconds.
+        let (bcast_tx, bcast_rx) = broadcast::channel::<Arc<Vec<u8>>>(16);
         let bridge = std::thread::Builder::new()
             .name("ash-bridge".into())
             .spawn(move || {
@@ -346,21 +347,20 @@ impl ServerHandle {
             let mut bcast_rx = bcast_rx;
             let udp_sock = Arc::clone(&udp_sock);
             let step = (protocol::MTU_DATA_MAX / bpf) * bpf;
-            let block_dur = Duration::from_millis(cfg.block_ms as u64);
-            let silence = Arc::new(vec![0u8; block_bytes]);
+            // Actual capture drives the pump. Synthesizing silent packets
+            // on each tiny scheduling miss produces audible dropouts.
             tasks.push(tokio::spawn(async move {
                 let mut seq: u32 = 0;
                 loop {
                     let chunk = tokio::select! {
                         _ = wait_shutdown(&mut shutdown_rx) => break,
-                        r = tokio::time::timeout(block_dur, bcast_rx.recv()) => match r {
-                            Ok(Ok(bytes)) => bytes,
-                            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))) => {
+                        r = bcast_rx.recv() => match r {
+                            Ok(bytes) => bytes,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                                 shared.udp_drops.fetch_add(skipped, Ordering::Relaxed);
-                                continue; // do not kill the stream on a short burst
+                                continue; // discard stale blocks after a lag
                             }
-                            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
-                            Err(_elapsed) => Arc::clone(&silence), // silence fill
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     };
                     // Split into MTU-sized, frame-aligned segments.

@@ -64,6 +64,9 @@ impl Capturer for PulseLoopCapturer {
         let mut child = Command::new("parec")
             .args([
                 "--raw",
+                // Request low latency from PipeWire-Pulse/PulseAudio.
+                // The server may negotiate a larger value if necessary.
+                "--latency-msec=20",
                 "--device",
                 &self.monitor,
                 "--format",
