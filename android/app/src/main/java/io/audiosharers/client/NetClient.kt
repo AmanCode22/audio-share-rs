@@ -270,7 +270,6 @@ class NetClient(
                 // PlaybackWriterShutdown has joined its writer thread.
                 runCatching { track.pause() }
                 runCatching { track.flush() }
-                runCatching { enhancer?.release() }
                 runCatching { track.release() }
             }
         }

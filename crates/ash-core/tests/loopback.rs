@@ -64,8 +64,10 @@ async fn run_roundtrip(tcp_data: bool) {
     .await
     .expect("client start");
 
-    // Give the pipeline a moment to move sine data through.
-    for _ in 0..30 {
+    // CI can stall on oversubscribed runners. Preserve the requirement to
+    // receive more than a full second of PCM, but allow up to 10 seconds for
+    // startup, capture scheduling and client stats to catch up.
+    for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let cs = client.stats();
         if cs.bytes_received > 48_000 * 2 * 2 {
