@@ -62,6 +62,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 /** The OS supplies its wallpaper-derived Material You palette on Android 12+. */
@@ -119,6 +120,15 @@ fun HomeScreen(store: SettingsStore) {
     val active = state is PlayerState.Playing || connecting
     val validPort = port.toIntOrNull()?.takeIf { it in 1..65535 }
     val addressValid = host.isNotBlank() && validPort != null
+
+    // Debounce slider movement to avoid flooding Android's service queue.
+    // Playback continues uninterrupted; gain applies to the next packets.
+    LaunchedEffect(loudness, active) {
+        if (active) {
+            delay(90L)
+            PlaybackService.updateBoost(context, loudness.toInt())
+        }
+    }
 
     fun settings(): Settings = Settings(
         host = host.trim(),

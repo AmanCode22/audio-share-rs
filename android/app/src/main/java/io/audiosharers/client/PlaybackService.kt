@@ -29,6 +29,13 @@ class PlaybackService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_UPDATE_BOOST -> {
+                // Reconfigure the running writer without stopping the
+                // socket, restarting AudioTrack, or reconnecting.
+                client?.updateBoost(intent.getIntExtra(EXTRA_LOUDNESS, 0))
+                if (client == null) stopSelfResult(startId)
+                return START_NOT_STICKY
+            }
             ACTION_STOP -> {
                 stopSelf()
                 return START_NOT_STICKY
@@ -108,6 +115,7 @@ class PlaybackService : Service() {
 
     companion object {
         const val ACTION_STOP = "io.audiosharers.client.STOP"
+        const val ACTION_UPDATE_BOOST = "io.audiosharers.client.UPDATE_BOOST"
         const val EXTRA_HOST = "host"
         const val EXTRA_PORT = "port"
         const val EXTRA_TCP = "tcp_data"
@@ -130,9 +138,21 @@ class PlaybackService : Service() {
         }
 
         fun stop(context: Context) {
-            context.startService(
-                Intent(context, PlaybackService::class.java).setAction(ACTION_STOP)
-            )
+            // Stop the already-running foreground service directly.
+            // Starting a new service solely to stop it can throw on
+            // newer Android background-service restrictions.
+            context.stopService(Intent(context, PlaybackService::class.java))
+        }
+
+        fun updateBoost(context: Context, gainMb: Int) {
+            val update = Intent(context, PlaybackService::class.java)
+                .setAction(ACTION_UPDATE_BOOST)
+                .putExtra(EXTRA_LOUDNESS, gainMb.coerceIn(0, 3000))
+            // The Activity calls this only for an active connection.
+            // Avoid crashing the UI if Android rejects a service start.
+            runCatching { context.startService(update) }.onFailure {
+                android.util.Log.w("PlaybackService", "Boost update unavailable", it)
+            }
         }
     }
 }

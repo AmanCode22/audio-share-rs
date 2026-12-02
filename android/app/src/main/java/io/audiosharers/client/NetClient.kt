@@ -4,7 +4,6 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
-import android.media.audiofx.LoudnessEnhancer
 import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
@@ -62,6 +61,8 @@ class NetClient(
     private val onState: (PlayerState) -> Unit,
 ) {
     private val tag = "NetClient"
+    // Updated at runtime by PlaybackService without restarting the session.
+    @Volatile private var currentBoostMb = loudnessGainMb.coerceIn(0, 3000)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
 
@@ -78,7 +79,6 @@ class NetClient(
     private val lastAudioAtMs = AtomicLong(0)
     @Volatile private var activeSocket: Socket? = null
     @Volatile private var activeDatagram: DatagramSocket? = null
-    @Volatile private var activeTrack: AudioTrack? = null
     private val writeLock = Any()
 
     private fun sendFrame(output: DataOutputStream, type: Int, flags: Int, payload: ByteArray) {
@@ -117,10 +117,17 @@ class NetClient(
         // Close sockets so readFrame/receive terminate immediately.
         runCatching { activeSocket?.close() }
         runCatching { activeDatagram?.close() }
-        runCatching { activeTrack?.pause() }
+        // Don't call AudioTrack methods from the service/UI thread.
+        // Its owner will stop the writer before releasing the track.
         job?.cancel()
+        scope.cancel() // Also cancel UDP/stats child jobs on disconnect.
         job = null
         onState(PlayerState.Idle)
+    }
+
+    /** Live software boost; never creates or configures an AudioEffect. */
+    fun updateBoost(gainMb: Int) {
+        currentBoostMb = gainMb.coerceIn(0, 3000)
     }
 
     private fun emitPlaying(hello: Protocol.Hello) {
@@ -193,15 +200,9 @@ class NetClient(
             // 4) Audio sink
             lastAudioAtMs.set(SystemClock.elapsedRealtime())
             val track = buildTrack(hello.format) ?: throw Protocol.ProtocolException("unsupported audio format")
-            activeTrack = track
-            var enhancer: LoudnessEnhancer? = null
             try {
-                if (loudnessGainMb > 0) {
-                    enhancer = LoudnessEnhancer(track.audioSessionId).also {
-                        it.setTargetGain(loudnessGainMb)
-                        it.setEnabled(true)
-                    }
-                }
+                // SoftwareBoost processes PCM on the playback thread.
+                // Optional Android effect engines must not block connection.
                 track.play()
 
                 // Separate network reception from blocking Android audio output.
@@ -257,21 +258,20 @@ class NetClient(
                 } finally {
                     udpTask?.cancel()
                     statsTask.cancel()
-                    // A pause releases a blocked AudioTrack.write, then
-                    // the writer exits before the AudioTrack is released.
-                    audioQueue.clear()
-                    runCatching { track.pause() }
-                    writer.interrupt()
-                    runCatching { writer.join(1500L) }
+                    // A timed join is unsafe: AudioTrack.release() must never
+                    // race with an outstanding write on another thread.
+                    PlaybackWriterShutdown.stopAndJoin(writer) { audioQueue.clear() }
                     if (audioQueue.droppedPackets() > 0) {
                         Log.w(tag, "Dropped ${audioQueue.droppedPackets()} stale playback packets")
                     }
                 }
             } finally {
-                try { track.pause(); track.flush() } catch (_: Exception) {}
-                track.release()
-                activeTrack = null
+                // Only the session-owner thread releases AudioTrack, AFTER
+                // PlaybackWriterShutdown has joined its writer thread.
+                runCatching { track.pause() }
+                runCatching { track.flush() }
                 runCatching { enhancer?.release() }
+                runCatching { track.release() }
             }
         }
         activeSocket = null
@@ -299,7 +299,10 @@ class NetClient(
 
     private fun launchUdp(session: Int, queue: LatestAudioQueue, hello: Protocol.Hello, cookie: ByteArray): Job =
         scope.launch {
-            DatagramSocket().use { sock ->
+            var thisSocket: DatagramSocket? = null
+            try {
+                DatagramSocket().use { sock ->
+                    thisSocket = sock
                 activeDatagram = sock
                 sock.reuseAddress = true
                 val addr = InetAddress.getByName(host)
@@ -341,8 +344,20 @@ class NetClient(
                     }
                     lostPackets.set(reorder.lost)
                 }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Closing a UDP socket on Disconnect raises SocketException.
+                // An uncaught child exception in a SupervisorJob can crash
+                // Android via its default coroutine exception handler.
+                if (!stopped && isActive) {
+                    Log.w(tag, "UDP receiver failed; reconnecting", e)
+                    runCatching { activeSocket?.close() }
+                }
+            } finally {
+                if (activeDatagram === thisSocket) activeDatagram = null
             }
-            activeDatagram = null
         }
 
     /** Keep AudioTrack writes off the UDP receive coroutine. */
@@ -375,23 +390,34 @@ class NetClient(
     private fun writePcm(track: AudioTrack, seq: Int, pcm: ByteArray, format: Protocol.AudioFormat) {
         // Float AudioTrack requires a direct ByteBuffer (byte[] writes can
         // return ERROR_BAD_VALUE). Handle short writes in either format.
+        // Compute gain for each packet so slider changes take effect live.
+        val playbackPcm = SoftwareBoost.apply(
+            pcm, format.encoding == Protocol.Encoding.F32LE, currentBoostMb
+        )
         var offset = 0
         val direct = if (format.encoding == Protocol.Encoding.F32LE) {
-            ByteBuffer.allocateDirect(pcm.size).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
-                put(pcm)
+            ByteBuffer.allocateDirect(playbackPcm.size).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
+                put(playbackPcm)
                 flip()
             }
         } else null
-        while (offset < pcm.size && !stopped && !Thread.currentThread().isInterrupted) {
+        while (offset < playbackPcm.size && !stopped && !Thread.currentThread().isInterrupted) {
             val count = if (direct != null) {
-                track.write(direct, pcm.size - offset, AudioTrack.WRITE_BLOCKING)
+                track.write(direct, playbackPcm.size - offset, AudioTrack.WRITE_NON_BLOCKING)
             } else {
-                track.write(pcm, offset, pcm.size - offset, AudioTrack.WRITE_BLOCKING)
+                track.write(playbackPcm, offset, playbackPcm.size - offset, AudioTrack.WRITE_NON_BLOCKING)
             }
-            if (count <= 0) throw Protocol.ProtocolException("AudioTrack write failed: $count")
+            // Nonblocking writes return 0 when the speaker buffer is full.
+            // Yield instead of treating this normal condition as a fatal error.
+            if (count < 0) throw Protocol.ProtocolException("AudioTrack write failed: $count")
+            if (count == 0) {
+                Thread.sleep(2L) // interruptible: Disconnect can stop promptly
+                continue
+            }
             offset += count
             writtenBytes.addAndGet(count.toLong())
         }
+        if (stopped || Thread.currentThread().isInterrupted) return
         // Report actual queued duration rather than fixed buffer capacity.
         val writtenFrames = writtenBytes.get() / format.bytesPerFrame
         val playedFrames = track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
