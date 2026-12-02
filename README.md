@@ -11,7 +11,7 @@ player is a Jetpack Compose app with Material 3 Expressive.
 > cross-platform GUI, fully YAML-driven builds — desktop *and* Android —
 > and an end-to-end tested core. See the original project for the prior
 > art; this codebase shares no code with it.
-
+Star this repo if you liked it.
 ---
 
 ## Feature comparison vs. the original
