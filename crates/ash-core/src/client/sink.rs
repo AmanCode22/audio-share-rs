@@ -196,18 +196,14 @@ pub mod cpal_sink {
                 Some(name) => {
                     let needle = name.to_lowercase();
                     host.output_devices()?
-                        .find(|d| {
-                            d.name()
-                                .map(|n| n.to_lowercase().contains(&needle))
-                                .unwrap_or(false)
-                        })
+                        .find(|d| d.to_string().to_lowercase().contains(&needle))
                         .with_context(|| format!("output device matching '{name}' not found"))?
                 }
                 None => host
                     .default_output_device()
                     .context("no default output device")?,
             };
-            let dev_name = device.name().unwrap_or_default().to_string();
+            let dev_name = device.to_string();
 
             // Prefer the server's rate/channels when supported.
             let supported: Vec<cpal::SupportedStreamConfigRange> =
@@ -217,10 +213,10 @@ pub mod cpal_sink {
                 .iter()
                 .find(|r| {
                     r.channels() == want_ch
-                        && r.min_sample_rate().0 <= format.sample_rate
-                        && r.max_sample_rate().0 >= format.sample_rate
+                        && r.min_sample_rate() <= format.sample_rate
+                        && r.max_sample_rate() >= format.sample_rate
                 })
-                .map(|r| r.with_sample_rate(cpal::SampleRate(format.sample_rate)))
+                .map(|r| r.with_sample_rate(format.sample_rate))
                 .or_else(|| {
                     supported
                         .iter()
@@ -243,11 +239,11 @@ pub mod cpal_sink {
                 .context("no supported output config")?;
 
             let dev_channels = cfg.channels();
-            let dev_rate = cfg.sample_rate().0;
+            let dev_rate = cfg.sample_rate();
             let sample_format = cfg.sample_format();
             let stream_cfg = cpal::StreamConfig {
                 channels: dev_channels,
-                sample_rate: cpal::SampleRate(dev_rate),
+                sample_rate: dev_rate,
                 buffer_size: cpal::BufferSize::Default,
             };
 
@@ -278,7 +274,7 @@ pub mod cpal_sink {
                             true => host.default_output_device().context("no output device")?,
                             false => host
                                 .output_devices()?
-                                .find(|d| d.name().map(|n| n == dev_name).unwrap_or(false))
+                                .find(|d| d.to_string() == dev_name)
                                 .context("output device vanished")?,
                         };
                         let err_fn = |e| tracing::warn!("output stream error: {e}");
@@ -286,7 +282,7 @@ pub mod cpal_sink {
                         let mut scratch: Vec<f32> = Vec::new();
                         let stream = match sample_format {
                             cpal::SampleFormat::F32 => device.build_output_stream(
-                                &stream_cfg,
+                                stream_cfg,
                                 move |data: &mut [f32], _| {
                                     scratch.resize(data.len(), 0.0);
                                     let miss = pop_frames_into(&ring, &mut scratch);
@@ -302,7 +298,7 @@ pub mod cpal_sink {
                                 None,
                             )?,
                             cpal::SampleFormat::I16 => device.build_output_stream(
-                                &stream_cfg,
+                                stream_cfg,
                                 move |data: &mut [i16], _| {
                                     scratch.resize(data.len(), 0.0);
                                     let miss = pop_frames_into(&ring, &mut scratch);
@@ -318,7 +314,7 @@ pub mod cpal_sink {
                                 None,
                             )?,
                             cpal::SampleFormat::U8 => device.build_output_stream(
-                                &stream_cfg,
+                                stream_cfg,
                                 move |data: &mut [u8], _| {
                                     scratch.resize(data.len(), 0.0);
                                     let miss = pop_frames_into(&ring, &mut scratch);
@@ -497,20 +493,19 @@ pub fn list_output_devices() -> anyhow::Result<Vec<crate::capture::DeviceInfo>> 
     let host = cpal::default_host();
     let default_name = host
         .default_output_device()
-        .and_then(|d| d.name().ok())
-        .map(|s| s.to_lowercase());
+        .map(|d| d.to_string().to_lowercase());
     let mut out = Vec::new();
     for d in host.output_devices()? {
         let Ok(cfg) = d.default_output_config() else {
             continue;
         };
-        let name = d.name().unwrap_or_default().to_string();
+        let name = d.to_string();
         out.push(crate::capture::DeviceInfo {
             is_default: default_name
                 .as_ref()
                 .map(|def| name.to_lowercase() == *def)
                 .unwrap_or(false),
-            sample_rate: cfg.sample_rate().0,
+            sample_rate: cfg.sample_rate(),
             channels: cfg.channels(),
             name,
         });

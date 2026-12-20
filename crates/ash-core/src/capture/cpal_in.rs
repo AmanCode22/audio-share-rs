@@ -39,11 +39,11 @@ impl CpalCapturer {
                 .default_input_device()
                 .context("no default input device available")?,
         };
-        let name = device.name().unwrap_or_default().to_string();
+        let name = device.to_string();
         let cfg = device
             .default_input_config()
             .context("input config failed")?;
-        let format = AudioFormat::new(encoding, cfg.channels(), cfg.sample_rate().0);
+        let format = AudioFormat::new(encoding, cfg.channels(), cfg.sample_rate());
         Ok(Self {
             format,
             device_name: name,
@@ -59,11 +59,9 @@ impl CpalCapturer {
 
 fn find_input_device(host: &cpal::Host, needle: &str) -> Option<cpal::Device> {
     let needle = needle.to_lowercase();
-    host.devices().ok()?.find(|d| {
-        d.name()
-            .map(|n| n.to_lowercase().contains(&needle))
-            .unwrap_or(false)
-    })
+    host.devices()
+        .ok()?
+        .find(|d| d.to_string().to_lowercase().contains(&needle))
 }
 
 /// Enumerate input devices (microphones and monitor sources).
@@ -71,20 +69,19 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>> {
     let host = cpal::default_host();
     let default_name = host
         .default_input_device()
-        .and_then(|d| d.name().ok())
-        .map(|s| s.to_lowercase());
+        .map(|d| d.to_string().to_lowercase());
     let mut out = Vec::new();
     for d in host.devices()? {
         let Ok(cfg) = d.default_input_config() else {
             continue;
         };
-        let name = d.name().unwrap_or_default().to_string();
+        let name = d.to_string();
         out.push(DeviceInfo {
             is_default: default_name
                 .as_ref()
                 .map(|def| name.to_lowercase() == *def)
                 .unwrap_or(false),
-            sample_rate: cfg.sample_rate().0,
+            sample_rate: cfg.sample_rate(),
             channels: cfg.channels(),
             name,
         });
@@ -125,13 +122,13 @@ impl Capturer for CpalCapturer {
                             return;
                         }
                     };
-                    let stream_cfg: cpal::StreamConfig = cfg.clone().into();
+                    let stream_cfg: cpal::StreamConfig = cfg.into();
                     let enc = format.encoding;
                     let err_fn = |e| tracing::warn!("cpal input stream error: {e}");
                     let build = || -> Result<cpal::Stream> {
                         match cfg.sample_format() {
                             cpal::SampleFormat::F32 => Ok(device.build_input_stream(
-                                &stream_cfg,
+                                stream_cfg,
                                 move |data: &[f32], _| {
                                     let _ = out.send(f32_samples_to_bytes(data, enc));
                                 },
@@ -139,7 +136,7 @@ impl Capturer for CpalCapturer {
                                 None,
                             )?),
                             cpal::SampleFormat::I16 => Ok(device.build_input_stream(
-                                &stream_cfg,
+                                stream_cfg,
                                 move |data: &[i16], _| {
                                     let f: Vec<f32> =
                                         data.iter().map(|&s| s as f32 / 32768.0).collect();
@@ -149,7 +146,7 @@ impl Capturer for CpalCapturer {
                                 None,
                             )?),
                             cpal::SampleFormat::U8 => Ok(device.build_input_stream(
-                                &stream_cfg,
+                                stream_cfg,
                                 move |data: &[u8], _| {
                                     let f: Vec<f32> =
                                         data.iter().map(|&s| (s as f32 - 128.0) / 128.0).collect();
