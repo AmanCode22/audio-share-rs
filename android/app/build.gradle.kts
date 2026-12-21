@@ -7,7 +7,8 @@ plugins {
 
 android {
     namespace = "io.audiosharers.client"
-    compileSdk = 36
+    compileSdk = 37
+    compileSdkMinor = 2
 
     defaultConfig {
         applicationId = "io.audiosharers.client"
